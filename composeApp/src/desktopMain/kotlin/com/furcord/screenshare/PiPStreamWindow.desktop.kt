@@ -286,6 +286,7 @@ actual fun PiPStreamWindow(
                                 }
                             }
                         }
+                        if (!isSelfView) DirectorCutButton(size = 44.dp)
                         if (isFullscreen && chatPanel != null) {
                             TextButton(onClick = { chatOpen = !chatOpen }) {
                                 Text(if (chatOpen) "Sohbeti Gizle" else "Sohbeti Göster", color = Color(0xFFD4D6DA), fontSize = 12.sp)

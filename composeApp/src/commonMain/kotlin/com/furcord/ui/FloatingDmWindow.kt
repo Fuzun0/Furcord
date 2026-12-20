@@ -1,6 +1,7 @@
 package com.furcord.ui
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.hoverable
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import com.furcord.ui.clickable
@@ -37,6 +38,9 @@ import com.furcord.auth.ChatMessage
 import com.furcord.auth.DmRepository
 import com.furcord.auth.FriendEntry
 import com.furcord.auth.FirestoreClient
+import com.furcord.auth.TYPING_DISPLAY_TTL_MS
+import com.furcord.auth.TYPING_HOT_WINDOW_MS
+import com.furcord.auth.TypingThrottle
 import java.awt.FileDialog
 import java.awt.Frame
 import kotlinx.coroutines.Dispatchers
@@ -421,6 +425,10 @@ private fun DmChatPane(
     var sendingImage  by remember { mutableStateOf(false) }
     var sendError     by remember { mutableStateOf("") }
     var replyingTo    by remember(recipientUid) { mutableStateOf<ChatMessage?>(null) }
+    var otherTyping      by remember(recipientUid) { mutableStateOf(false) }
+    var otherTypingUntil by remember(recipientUid) { mutableStateOf(0L) }
+    var lastActivity     by remember(recipientUid) { mutableStateOf(0L) }
+    val typingThrottle = remember(recipientUid) { TypingThrottle() }
     val dmId = remember(recipientUid) { listOf(currentUser.uid, recipientUid).sorted().joinToString("_") }
     // Kullanıcının bu sohbeti sildiği andan önceki mesajlar gösterilmez (silinince anında güncellenir)
     val clearedVersion by DmRepository.clearedVersion.collectAsState()
@@ -436,6 +444,7 @@ private fun DmChatPane(
     // Periyodik mesaj yoklama — timestamp cursor (kota tasarrufu); gelen kutusu yeni DM bildirirse hemen
     LaunchedEffect(recipientUid, incoming) {
         val backoff = PollBackoff(baseMs = 3_000, maxMs = 20_000, unfocusedMs = 15_000)
+        var firstTick = true
         while (isActive) {
             var changed = false
             runCatching {
@@ -443,11 +452,33 @@ private fun DmChatPane(
                 val newMsgs = FirestoreClient.listDmsSince(currentUser.uid, recipientUid, lastTs, currentUser.idToken)
                 if (newMsgs.isNotEmpty()) {
                     changed = true
+                    lastActivity = System.currentTimeMillis()
                     messages = (messages + newMsgs).distinctBy { it.id }.sortedBy { it.timestamp }
                 }
             }
-            delay(backoff.next(changed))
+            // "yazıyor..." okuması (+1 okuma/tur): yalnızca odaktayken; sohbet soğuksa (2 dk sessiz) ilk tur dışında atlanır
+            val nowMs = System.currentTimeMillis()
+            if (Notifier.windowFocused && (firstTick || nowMs - lastActivity < TYPING_HOT_WINDOW_MS)) {
+                runCatching {
+                    val at = FirestoreClient.getDmTyping(currentUser.uid, recipientUid, currentUser.idToken)
+                    val lastTheirs = messages.filter { it.uid == recipientUid }.maxOfOrNull { it.timestamp } ?: 0L
+                    val typing = at > 0 && nowMs - at < TYPING_DISPLAY_TTL_MS && at > lastTheirs
+                    otherTyping = typing
+                    otherTypingUntil = nowMs + TYPING_DISPLAY_TTL_MS
+                    if (typing) { changed = true; lastActivity = nowMs }
+                }
+            } else if (otherTyping && !Notifier.windowFocused) otherTyping = false
+            firstTick = false
+            val next = backoff.next(changed)
+            delay(if (System.currentTimeMillis() - lastActivity < TYPING_HOT_WINDOW_MS) minOf(next, 4_000L) else next)
         }
+    }
+
+    // Ağ kullanmadan süre dolunca "yazıyor..." kaybolsun
+    LaunchedEffect(otherTypingUntil) {
+        val w = otherTypingUntil - System.currentTimeMillis()
+        if (w > 0) delay(w)
+        if (System.currentTimeMillis() >= otherTypingUntil) otherTyping = false
     }
 
     val visibleMessages = remember(messages, clearedTs) { messages.filter { it.timestamp > clearedTs } }
@@ -498,6 +529,8 @@ private fun DmChatPane(
         if (text.isEmpty() || sending) return
         val reply = replyingTo; replyingTo = null
         sending = true; inputText = ""
+        typingThrottle.reset()
+        lastActivity = System.currentTimeMillis()
         scope.launch {
             runCatching {
                 FirestoreClient.sendDm(
@@ -520,6 +553,34 @@ private fun DmChatPane(
         }
     }
 
+    suspend fun sendDmFiles(files: List<java.io.File>, replyForImage: ChatMessage?) {
+        withContext(Dispatchers.Main) { sendingImage = true }
+        try {
+            val senderNick = currentUser.nickname.ifBlank { currentUser.displayName.ifBlank { currentUser.email } }
+            files.forEachIndexed { idx, f ->
+                val attUrl = com.furcord.download.Attachments.prepare(f, currentUser.idToken)
+                FirestoreClient.sendDm(
+                    senderUid    = currentUser.uid,
+                    senderName   = senderNick,
+                    senderPhoto  = currentUser.photoURL,
+                    recipientUid = recipientUid,
+                    text         = "",
+                    idToken      = currentUser.idToken,
+                    imageUrl     = attUrl,
+                    replyToId    = if (idx == 0) replyForImage?.id ?: "" else "",
+                    replyToUser  = if (idx == 0) replyForImage?.username ?: "" else "",
+                    replyToText  = if (idx == 0) quotePreviewText(replyForImage?.text ?: "", replyForImage?.imageUrl ?: "") else "",
+                )
+            }
+            val fresh = FirestoreClient.listDms(currentUser.uid, recipientUid, currentUser.idToken)
+            withContext(Dispatchers.Main) { if (fresh.isNotEmpty()) messages = fresh }
+        } catch (e: Exception) {
+            withContext(Dispatchers.Main) { sendError = e.message ?: "Dosya gönderilemedi." }
+        } finally {
+            withContext(Dispatchers.Main) { sendingImage = false }
+        }
+    }
+
     fun sendImage() {
         if (sendingImage) return
         val replyForImage = replyingTo; replyingTo = null
@@ -530,30 +591,11 @@ private fun DmChatPane(
                 dialog.file?.let { name -> java.io.File(dir, name) }
             } ?: return@launch
             if (!selectedFile.exists()) return@launch
-            withContext(Dispatchers.Main) { sendingImage = true }
-            try {
-                val senderNick = currentUser.nickname.ifBlank { currentUser.displayName.ifBlank { currentUser.email } }
-                val attUrl = com.furcord.download.Attachments.prepare(selectedFile, currentUser.idToken)
-                FirestoreClient.sendDm(
-                    senderUid    = currentUser.uid,
-                    senderName   = senderNick,
-                    senderPhoto  = currentUser.photoURL,
-                    recipientUid = recipientUid,
-                    text         = "",
-                    idToken      = currentUser.idToken,
-                    imageUrl     = attUrl,
-                    replyToId    = replyForImage?.id ?: "",
-                    replyToUser  = replyForImage?.username ?: "",
-                    replyToText  = quotePreviewText(replyForImage?.text ?: "", replyForImage?.imageUrl ?: ""),
-                )
-                val fresh = FirestoreClient.listDms(currentUser.uid, recipientUid, currentUser.idToken)
-                withContext(Dispatchers.Main) { if (fresh.isNotEmpty()) messages = fresh }
-            } catch (e: Exception) {
-                withContext(Dispatchers.Main) { sendError = e.message ?: "Dosya gönderilemedi." }
-            }
-            withContext(Dispatchers.Main) { sendingImage = false }
+            sendDmFiles(listOf(selectedFile), replyForImage)
         }
     }
+
+    var dmDropHover by remember { mutableStateOf(false) }
 
     if (sendError.isNotEmpty()) {
         AlertDialog(
@@ -564,7 +606,23 @@ private fun DmChatPane(
         )
     }
 
-    Column(modifier = modifier) {
+    Column(
+        modifier = modifier
+            .fileDropTarget(
+                enabled = true,
+                onHover = { dmDropHover = it },
+                onFiles = { dropped ->
+                    val list = dropped.filter { it.exists() && !it.isDirectory }.take(5)
+                    if (list.isEmpty()) return@fileDropTarget
+                    if (sendingImage) { sendError = "Önceki dosya gönderiliyor, lütfen bekleyin."; return@fileDropTarget }
+                    val reply = replyingTo; replyingTo = null
+                    scope.launch(Dispatchers.IO) { sendDmFiles(list, reply) }
+                },
+            )
+            .then(
+                if (dmDropHover) Modifier.border(2.dp, Color(0xFF7C5CFF), RoundedCornerShape(8.dp)) else Modifier
+            ),
+    ) {
         // ── Sohbet başlık satırı ──────────────────────────────────────────────
         Row(
             modifier = Modifier
@@ -649,6 +707,8 @@ private fun DmChatPane(
             }
         }
 
+        TypingLine(if (otherTyping) listOf(recipientName) else emptyList(), FwSub, Modifier.background(FwBg))
+
         // ── Mesaj giriş alanı ─────────────────────────────────────────────────
         Row(
             modifier              = Modifier
@@ -660,7 +720,13 @@ private fun DmChatPane(
         ) {
             OutlinedTextField(
                 value         = inputText,
-                onValueChange = { inputText = it },
+                onValueChange = {
+                    inputText = it
+                    lastActivity = System.currentTimeMillis()
+                    if (typingThrottle.shouldSend(it)) scope.launch {
+                        FirestoreClient.setDmTyping(currentUser.uid, recipientUid, currentUser.idToken)
+                    }
+                },
                 modifier      = Modifier
                     .weight(1f)
                     .onPreviewKeyEvent { event ->
@@ -774,7 +840,10 @@ private fun DmBubble(
                                 }
                             }
                         }
-                        if (msg.text.isNotBlank()) Text(msg.text, color = FwText, fontSize = 13.sp)
+                        if (msg.text.isNotBlank()) {
+                            LinkifiedText(msg.text, fontSize = 13.sp, color = FwText, linkColor = Color(0xFFBBD0FF))
+                            LinkPreviewCard(msg.text, maxWidth = 240.dp, compact = true)
+                        }
                         if (msg.imageUrl.isNotBlank()) {
                             AttachmentView(
                                 url        = msg.imageUrl,

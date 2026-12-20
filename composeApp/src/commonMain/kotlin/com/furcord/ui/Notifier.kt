@@ -45,6 +45,18 @@ object Notifier {
         notify("$username  •  $serverName", body)
     }
 
+    fun notifyMention(serverName: String, fromName: String, body: String) {
+        lastDmTarget = null
+        notify("$fromName seni andı  •  $serverName", body)
+    }
+
+    fun notifyStreamRequest(fromName: String, gameName: String) {
+        lastDmTarget = null
+        val body = if (gameName.isNotBlank()) "$gameName oynuyorsun, senden yayın yapmanı istiyor" else "Senden yayın yapmanı istiyor"
+        notify(fromName, body)
+        runCatching { com.furcord.platform.SoundEffect.playNotify() }
+    }
+
     /** Bildirim (veya tepsi simgesi) tıklandığında masaüstü tarafı çağırır. */
     fun onActivated() {
         val t = lastDmTarget ?: return

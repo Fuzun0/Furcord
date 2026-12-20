@@ -28,6 +28,8 @@ import com.furcord.auth.AuthUser
 import com.furcord.auth.FirestoreClient
 import com.furcord.auth.FriendRequest
 import com.furcord.auth.JoinRequestNotif
+import com.furcord.auth.MentionNotif
+import com.furcord.auth.ServerSummary
 import com.furcord.auth.ServerInviteNotif
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -54,12 +56,16 @@ fun NotificationBell(
     currentUser: AuthUser,
     hasUpdate: Boolean = false,
     onJoinServer: ((serverId: String, serverName: String) -> Unit)? = null,
+    onOpenServer: ((serverId: String, serverName: String) -> Unit)? = null,
 ) {
     val scope = rememberCoroutineScope()
 
     val friendRequests by com.furcord.auth.NotificationPoller.friendRequests.collectAsState()
     val serverInvites  by com.furcord.auth.NotificationPoller.serverInvites.collectAsState()
     val joinRequests   by com.furcord.auth.NotificationPoller.joinRequests.collectAsState()
+    val mentions       by com.furcord.auth.NotificationPoller.mentions.collectAsState()
+    val streamRequests by com.furcord.auth.NotificationPoller.streamRequests.collectAsState()
+    val unreadServers  by com.furcord.auth.ServerUnreadRepository.unreadServers.collectAsState()
     var showPanel       by remember { mutableStateOf(false) }
     var expandFriends   by remember { mutableStateOf(true) }
     var expandInvites   by remember { mutableStateOf(true) }
@@ -68,7 +74,7 @@ fun NotificationBell(
     var expandedFriendUid   by remember { mutableStateOf<String?>(null) }
     var expandedInviteId    by remember { mutableStateOf<String?>(null) }
 
-    val totalCount = friendRequests.size + serverInvites.size + joinRequests.size + (if (hasUpdate) 1 else 0)
+    val totalCount = friendRequests.size + serverInvites.size + joinRequests.size + streamRequests.size + mentions.size + unreadServers.size + (if (hasUpdate) 1 else 0)
 
     Box {
         // ── Çan butonu ────────────────────────────────────────────────────────
@@ -199,6 +205,35 @@ fun NotificationBell(
                                 }
                             }
 
+                            // ── Yayın İstekleri ───────────────────────────
+                            if (streamRequests.isNotEmpty()) {
+                                item {
+                                    Row(
+                                        Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 6.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Text("Yayın İstekleri", color = NB_TEXT,
+                                            fontWeight = FontWeight.SemiBold, fontSize = 13.sp,
+                                            modifier = Modifier.weight(1f))
+                                        Box(
+                                            Modifier.clip(CircleShape).background(NB_ACCENT)
+                                                .padding(horizontal = 6.dp, vertical = 2.dp),
+                                        ) {
+                                            Text("${streamRequests.size}", color = Color.White, fontSize = 11.sp)
+                                        }
+                                    }
+                                }
+                                items(streamRequests, key = { "sr_" + it.fromUid }) { req ->
+                                    NotifStreamRequestRow(
+                                        req = req,
+                                        onDismiss = {
+                                            com.furcord.auth.NotificationPoller.dropStreamRequest(req.fromUid)
+                                            scope.launch { FirestoreClient.removeStreamRequest(currentUser.uid, req.fromUid, currentUser.idToken) }
+                                        },
+                                    )
+                                }
+                            }
+
                             // ── Sunucuya Katılma İstekleri (sunucu sahibi) ─
                             if (joinRequests.isNotEmpty()) {
                                 item {
@@ -301,6 +336,85 @@ fun NotificationBell(
                                     }
                                 }
                             }
+
+                            // ── @Bahsetmeler ──────────────────────────────
+                            if (mentions.isNotEmpty() || unreadServers.isNotEmpty()) {
+                                item {
+                                    Row(
+                                        Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 2.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Spacer(Modifier.weight(1f))
+                                        TextButton(
+                                            onClick = { com.furcord.auth.ServerUnreadRepository.markAllRead() },
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                            modifier = Modifier.height(24.dp),
+                                        ) { Text("Tümünü okundu say", color = NB_ACCENT, fontSize = 11.sp) }
+                                    }
+                                }
+                            }
+                            if (mentions.isNotEmpty()) {
+                                item {
+                                    Row(
+                                        Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 6.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Text("Bahsetmeler", color = NB_TEXT,
+                                            fontWeight = FontWeight.SemiBold, fontSize = 13.sp,
+                                            modifier = Modifier.weight(1f))
+                                        Box(
+                                            Modifier.clip(CircleShape).background(NB_RED)
+                                                .padding(horizontal = 6.dp, vertical = 2.dp),
+                                        ) {
+                                            Text("${mentions.size}", color = Color.White, fontSize = 11.sp)
+                                        }
+                                    }
+                                }
+                                items(mentions, key = { "m_" + it.docId }) { m ->
+                                    NotifMentionRow(
+                                        m = m,
+                                        onClick = {
+                                            com.furcord.auth.ServerUnreadRepository.dismissMention(m)
+                                            com.furcord.auth.ServerUnreadRepository.markRead(m.serverId)
+                                            showPanel = false
+                                            onOpenServer?.invoke(m.serverId, m.serverName)
+                                        },
+                                    )
+                                }
+                            }
+
+                            // ── Okunmamış sunucu mesajları ────────────────
+                            if (unreadServers.isNotEmpty()) {
+                                item {
+                                    if (mentions.isNotEmpty()) {
+                                        HorizontalDivider(color = NB_OUTLINE, modifier = Modifier.padding(vertical = 4.dp))
+                                    }
+                                    Row(
+                                        Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 6.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Text("Okunmamış Mesajlar", color = NB_TEXT,
+                                            fontWeight = FontWeight.SemiBold, fontSize = 13.sp,
+                                            modifier = Modifier.weight(1f))
+                                        Box(
+                                            Modifier.clip(CircleShape).background(NB_ACCENT)
+                                                .padding(horizontal = 6.dp, vertical = 2.dp),
+                                        ) {
+                                            Text("${unreadServers.size}", color = Color.White, fontSize = 11.sp)
+                                        }
+                                    }
+                                }
+                                items(unreadServers, key = { "u_" + it.serverId }) { s ->
+                                    NotifUnreadServerRow(
+                                        s = s,
+                                        onClick = {
+                                            com.furcord.auth.ServerUnreadRepository.markRead(s.serverId)
+                                            showPanel = false
+                                            onOpenServer?.invoke(s.serverId, s.serverName)
+                                        },
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -361,6 +475,39 @@ private fun NotifFriendRow(
                 ) { Text("Reddet", fontSize = 12.sp, color = NB_RED) }
             }
         }
+    }
+}
+
+// ── Yayın isteği satırı ───────────────────────────────────────────────────────
+@Composable
+private fun NotifStreamRequestRow(req: com.furcord.auth.StreamRequestNotif, onDismiss: () -> Unit) {
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .padding(start = 16.dp, bottom = 2.dp)
+            .clip(RoundedCornerShape(6.dp))
+            .background(AppColors.BgDark)
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            UserAvatar(displayName = req.fromName, photoURL = "", size = 28)
+            Spacer(Modifier.width(8.dp))
+            Column(Modifier.weight(1f)) {
+                Text("${req.fromName} senden yayın yapmanı istiyor",
+                    color = NB_TEXT, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                val sub = listOfNotNull(
+                    req.gameName.takeIf { it.isNotBlank() }?.let { "🎮 $it" },
+                    req.serverName.takeIf { it.isNotBlank() },
+                ).joinToString("  •  ")
+                if (sub.isNotEmpty()) Text(sub, color = NB_SUB, fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+        }
+        Button(
+            onClick = onDismiss,
+            modifier = Modifier.fillMaxWidth().padding(top = 8.dp).height(32.dp),
+            colors = ButtonDefaults.buttonColors(containerColor = NB_ACCENT),
+            contentPadding = PaddingValues(0.dp),
+        ) { Text("Tamam", fontSize = 12.sp, color = Color.White) }
     }
 }
 
@@ -466,6 +613,69 @@ private fun NotifServerRow(
                     contentPadding = PaddingValues(0.dp),
                 ) { Text("Reddet", fontSize = 12.sp, color = NB_RED) }
             }
+        }
+    }
+}
+
+// ── @Bahsetme satırı ──────────────────────────────────────────────────────────
+@Composable
+private fun NotifMentionRow(m: MentionNotif, onClick: () -> Unit) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .padding(start = 16.dp, bottom = 2.dp)
+            .clip(RoundedCornerShape(6.dp))
+            .background(AppColors.BgDark)
+            .clickable { onClick() }
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        UserAvatar(displayName = m.fromName, photoURL = "", size = 28)
+        Spacer(Modifier.width(8.dp))
+        Column(Modifier.weight(1f)) {
+            Text("${m.fromName} seni ${m.serverName.ifBlank { "bir sunucuda" }} sunucusunda andı",
+                color = NB_TEXT, fontSize = 12.sp, fontWeight = FontWeight.Medium,
+                maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(m.text, color = NB_SUB, fontSize = 11.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+        }
+    }
+}
+
+// ── Okunmamış sunucu mesajı satırı ────────────────────────────────────────────
+@Composable
+private fun NotifUnreadServerRow(s: ServerSummary, onClick: () -> Unit) {
+    val iconBmp = rememberCachedImage(ServerIcons.urls[s.serverId] ?: "")
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .padding(start = 16.dp, bottom = 2.dp)
+            .clip(RoundedCornerShape(6.dp))
+            .background(AppColors.BgDark)
+            .clickable { onClick() }
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            Modifier.size(28.dp).clip(RoundedCornerShape(8.dp)).background(NB_ACCENT),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (iconBmp != null) {
+                androidx.compose.foundation.Image(
+                    bitmap = iconBmp, contentDescription = s.serverName,
+                    modifier = Modifier.fillMaxSize(),
+                    contentScale = androidx.compose.ui.layout.ContentScale.Crop,
+                )
+            } else {
+                Text(s.serverName.firstOrNull()?.uppercaseChar()?.toString() ?: "?",
+                    color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+            }
+        }
+        Spacer(Modifier.width(8.dp))
+        Column(Modifier.weight(1f)) {
+            Text(s.serverName.ifBlank { "Sunucu" }, color = NB_TEXT, fontSize = 13.sp, fontWeight = FontWeight.Medium,
+                maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text("Yeni mesaj  •  ${s.lastUser}: ${s.lastText}", color = NB_SUB, fontSize = 10.sp,
+                maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
     }
 }

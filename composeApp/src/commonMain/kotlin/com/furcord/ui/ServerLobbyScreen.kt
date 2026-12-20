@@ -320,6 +320,7 @@ fun ServerLobbyScreen(
             NotificationBell(
                 currentUser  = currentUser,
                 hasUpdate    = hasUpdate,
+                onOpenServer = { sid: String, sname: String -> onJoinServer(sid, sname) },
                 onJoinServer = { sid: String, sname: String ->
                     scope.launch {
                         runCatching {

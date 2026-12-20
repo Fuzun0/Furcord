@@ -21,6 +21,9 @@ data class ActiveUser(
     val username: String,
     val color: String,
     val photoURL: String,
+    val game: String = "",
+    /** Özel giriş sesi kimliği (JoinSounds). Boş = varsayılan çan. */
+    val joinSound: String = "",
 )
 
 data class ChatMessage(
@@ -36,6 +39,14 @@ data class ChatMessage(
     val replyToText:  String = "",  // Yanıtlanan mesajın kısa önizlemesi
     /** emoji → tepki veren kullanıcı uid'leri */
     val reactions:    Map<String, List<String>> = emptyMap(),
+    /** "poll" = anket mesajı (text = soru). */
+    val type:         String = "",
+    val pollOptions:  List<String> = emptyList(),
+    val pollMulti:    Boolean = false,
+    /** Anket bitiş zamanı (epoch ms); 0 = süresiz. */
+    val pollEnds:     Long = 0L,
+    /** uid → seçilen seçenek indeksleri */
+    val votes:        Map<String, List<Int>> = emptyMap(),
 )
 
 /** Ses kanalına bağlı bir eşin bağlantı bilgileri. */
@@ -86,6 +97,37 @@ data class JoinRequestNotif(
     val timestamp:  Long,
 )
 
+/** Birinin senden "yayın yap" isteği. */
+data class StreamRequestNotif(
+    val fromUid:    String,
+    val fromName:   String,
+    val serverId:   String,
+    val serverName: String,
+    val gameName:   String,
+    val timestamp:  Long,
+)
+
+/** Sunucuda seni anan (@) mesaj bildirimi. */
+data class MentionNotif(
+    val docId:      String,
+    val serverId:   String,
+    val serverName: String,
+    val fromUid:    String,
+    val fromName:   String,
+    val text:       String,
+    val timestamp:  Long,
+)
+
+/** servers/{id} belgesindeki son mesaj özeti (okunmamış tespiti için). */
+data class ServerSummary(
+    val serverId: String,
+    val serverName: String,
+    val lastAt: Long,
+    val lastUid: String,
+    val lastUser: String,
+    val lastText: String,
+)
+
 /** İsimle sunucu arama sonucu. */
 data class ServerSearchResult(val id: String, val name: String, val ownerUid: String)
 
@@ -115,7 +157,7 @@ object MessageStore {
             val f = file(serverId)
             if (!f.exists()) return emptyList()
             f.readLines().filter { it.isNotBlank() }.mapNotNull { line ->
-                val p = line.split("\u0001", limit = 10)
+                val p = line.split("\u0001", limit = 14)
                 if (p.size < 6) return@mapNotNull null
                 ChatMessage(
                     id          = p[0],
@@ -123,11 +165,15 @@ object MessageStore {
                     username    = p[2],
                     photoURL    = p[3],
                     timestamp   = p[4].toLongOrNull() ?: 0L,
-                    text        = p[5],
+                    text        = p[5].replace('\u0003', '\n'),
                     imageUrl    = p.getOrElse(6) { "" },
                     replyToId   = p.getOrElse(7) { "" },
                     replyToUser = p.getOrElse(8) { "" },
-                    replyToText = p.getOrElse(9) { "" },
+                    replyToText = p.getOrElse(9) { "" }.replace('\u0003', '\n'),
+                    type        = p.getOrElse(10) { "" },
+                    pollOptions = p.getOrElse(11) { "" }.split("\u0002").filter { it.isNotEmpty() },
+                    pollMulti   = p.getOrElse(12) { "" } == "1",
+                    pollEnds    = p.getOrElse(13) { "" }.toLongOrNull() ?: 0L,
                 )
             }.sortedBy { it.timestamp }.also { mem[serverId] = it }
         } catch (_: Exception) { emptyList() }
@@ -139,7 +185,8 @@ object MessageStore {
         file(serverId).writeText(
             messages.joinToString("\n") { m ->
                 "${m.id}\u0001${m.uid}\u0001${m.username}\u0001${m.photoURL}\u0001${m.timestamp}" +
-                "\u0001${m.text}\u0001${m.imageUrl}\u0001${m.replyToId}\u0001${m.replyToUser}\u0001${m.replyToText}"
+                "\u0001${m.text.replace('\n', '\u0003')}\u0001${m.imageUrl}\u0001${m.replyToId}\u0001${m.replyToUser}\u0001${m.replyToText.replace('\n', '\u0003')}" +
+                "\u0001${m.type}\u0001${m.pollOptions.joinToString("\u0002")}\u0001${if (m.pollMulti) "1" else "0"}\u0001${m.pollEnds}"
             }
         )
     } catch (_: Exception) {}
@@ -235,8 +282,8 @@ object FirestoreClient {
     /** Creates a new server document with auto-generated ID. Returns the new document ID. */
     suspend fun createServer(name: String, creatorUid: String, idToken: String): String =
         withContext(Dispatchers.IO) {
-            val escapedName = name.replace("\\", "\\\\").replace("\"", "\\\"")
-            val escapedUid  = creatorUid.replace("\\", "\\\\").replace("\"", "\\\"")
+            val escapedName = name.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+            val escapedUid  = creatorUid.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
             val body = """{"fields":{"name":{"stringValue":"$escapedName"},"creatorUid":{"stringValue":"$escapedUid"}}}"""
             val (code, text) = request("POST", "$BASE/servers", body, idToken)
             if (code !in 200..299) throw Exception("Sunucu oluşturulamadı ($code): $text")
@@ -249,7 +296,7 @@ object FirestoreClient {
     /** Creates a voice channel in the server's voiceChannels subcollection. */
     suspend fun createVoiceChannel(serverId: String, name: String, order: Int, idToken: String) =
         withContext(Dispatchers.IO) {
-            val escapedName = name.replace("\\", "\\\\").replace("\"", "\\\"")
+            val escapedName = name.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
             val body = """{"fields":{"name":{"stringValue":"$escapedName"},"order":{"integerValue":"$order"}}}"""
             val (code, text) = request("POST", "$BASE/servers/$serverId/voiceChannels", body, idToken)
             if (code !in 200..299) throw Exception("Kanal oluşturulamadı ($code): $text")
@@ -278,7 +325,7 @@ object FirestoreClient {
     suspend fun upsertMember(
         serverId: String, uid: String, username: String, photoURL: String, idToken: String,
     ) = withContext(Dispatchers.IO) {
-        fun String.esc() = replace("\\", "\\\\").replace("\"", "\\\"")
+        fun String.esc() = replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
         val body = """{"fields":{"uid":{"stringValue":"${uid.esc()}"},"username":{"stringValue":"${username.esc()}"},"photoURL":{"stringValue":"${photoURL.esc()}"},"lastSeen":{"integerValue":"${System.currentTimeMillis()}"}}}"""
         val mask = "updateMask.fieldPaths=uid&updateMask.fieldPaths=username&updateMask.fieldPaths=photoURL&updateMask.fieldPaths=lastSeen"
         runCatching { request("PATCH", "$BASE/servers/$serverId/members/$uid?$mask", body, idToken) }
@@ -385,7 +432,7 @@ object FirestoreClient {
         ownerUid: String, serverId: String, serverName: String,
         fromUid: String, fromName: String, idToken: String,
     ) = withContext(Dispatchers.IO) {
-        fun String.esc() = replace("\\", "\\\\").replace("\"", "\\\"")
+        fun String.esc() = replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
         val body = """{"fields":{
             "type":{"stringValue":"join_request"},
             "serverId":{"stringValue":"${serverId.esc()}"},
@@ -424,7 +471,7 @@ object FirestoreClient {
     suspend fun approveJoinRequest(
         req: JoinRequestNotif, ownerUid: String, ownerName: String, idToken: String,
     ) = withContext(Dispatchers.IO) {
-        fun String.esc() = replace("\\", "\\\\").replace("\"", "\\\"")
+        fun String.esc() = replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
         val body = """{"fields":{
             "type":{"stringValue":"server_invite"},
             "approved":{"booleanValue":true},
@@ -538,7 +585,7 @@ object FirestoreClient {
     /** Aynı ses kanalındaki diğer kullanıcıların bağlantı bilgilerini getirir (sorgu sunucuda kanala göre süzülür). */
     suspend fun getVoicePeers(serverId: String, channelId: String, idToken: String): List<VoicePeer> =
         withContext(Dispatchers.IO) {
-            val body = """{"structuredQuery":{"from":[{"collectionId":"voicePeers"}],"where":{"fieldFilter":{"field":{"fieldPath":"channelId"},"op":"EQUAL","value":{"stringValue":"${channelId.replace("\\", "\\\\").replace("\"", "\\\"")}"}}},"limit":50}}"""
+            val body = """{"structuredQuery":{"from":[{"collectionId":"voicePeers"}],"where":{"fieldFilter":{"field":{"fieldPath":"channelId"},"op":"EQUAL","value":{"stringValue":"${channelId.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")}"}}},"limit":50}}"""
             val (code, text) = request("POST", "$BASE/servers/$serverId:runQuery", body, idToken)
             if (code !in 200..299) return@withContext emptyList()
             val docs = runCatching { fsJson.decodeFromString<List<FsQueryItem>>(text) }.getOrNull()
@@ -611,19 +658,66 @@ object FirestoreClient {
         replyToId:   String = "",
         replyToUser: String = "",
         replyToText: String = "",
+        pollOptions: List<String> = emptyList(),
+        pollMulti:   Boolean = false,
+        pollEnds:    Long = 0L,
     ) = withContext(Dispatchers.IO) {
-        fun String.esc() = replace("\\", "\\\\").replace("\"", "\\\"")
+        fun String.esc() = replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
         val ts = System.currentTimeMillis()
-        val imgField   = if (imageUrl.isNotBlank())   ",\"imageUrl\":{\"stringValue\":\"${imageUrl.esc()}\"}"   else ""
+        val pollField = if (pollOptions.isNotEmpty())
+            ",\"type\":{\"stringValue\":\"poll\"}" +
+            ",\"pollOptions\":{\"arrayValue\":{\"values\":[" + pollOptions.joinToString(",") { "{\"stringValue\":\"${it.esc()}\"}" } + "]}}" +
+            ",\"pollMulti\":{\"booleanValue\":$pollMulti}" +
+            ",\"pollEnds\":{\"integerValue\":\"$pollEnds\"}"
+        else ""
+        val imgField  = if (imageUrl.isNotBlank())   ",\"imageUrl\":{\"stringValue\":\"${imageUrl.esc()}\"}"   else ""
         val replyField = if (replyToId.isNotBlank())
             ",\"replyToId\":{\"stringValue\":\"${replyToId.esc()}\"}" +
             ",\"replyToUser\":{\"stringValue\":\"${replyToUser.esc()}\"}" +
             ",\"replyToText\":{\"stringValue\":\"${replyToText.take(120).esc()}\"}"
         else ""
-        val body = """{"fields":{"uid":{"stringValue":"${uid.esc()}"},"username":{"stringValue":"${username.esc()}"},"photoURL":{"stringValue":"${photoURL.esc()}"},"text":{"stringValue":"${text.esc()}"},"timestamp":{"integerValue":"$ts"}$imgField$replyField}}"""
+        val body = """{"fields":{"uid":{"stringValue":"${uid.esc()}"},"username":{"stringValue":"${username.esc()}"},"photoURL":{"stringValue":"${photoURL.esc()}"},"text":{"stringValue":"${text.esc()}"},"timestamp":{"integerValue":"$ts"}$imgField$replyField$pollField}}"""
         val (code, resp) = request("POST", "$BASE/servers/$serverId/messages", body, idToken)
         if (code !in 200..299) throw Exception("Mesaj gönderilemedi ($code): $resp")
+        // En iyi çabayla sunucu belgesine son mesaj özeti yaz (okunmamış göstergesi için). updateMask ZORUNLU.
+        runCatching {
+            val preview = if (pollOptions.isNotEmpty()) "📊 Anket: ${text.trim().take(60)}" else text.trim().take(80).ifEmpty { if (imageUrl.isNotBlank()) "📎 Görsel" else "" }
+            val sum = """{"fields":{"lastMsgAt":{"integerValue":"$ts"},"lastMsgUid":{"stringValue":"${uid.esc()}"},"lastMsgUser":{"stringValue":"${username.esc()}"},"lastMsgText":{"stringValue":"${preview.esc()}"}}}"""
+            request("PATCH", "$BASE/servers/$serverId?updateMask.fieldPaths=lastMsgAt&updateMask.fieldPaths=lastMsgUid&updateMask.fieldPaths=lastMsgUser&updateMask.fieldPaths=lastMsgText", sum, idToken)
+        }
     }
+
+    /** Mesajda @anılan üyelere bildirim yazar (okuma maliyeti yok: mevcut bildirim yoklaması okur). */
+    suspend fun sendMentionNotifs(
+        targetUids: List<String>, serverId: String, serverName: String,
+        fromUid: String, fromName: String, text: String, idToken: String,
+    ) = withContext(Dispatchers.IO) {
+        fun String.esc() = replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+        val ts = System.currentTimeMillis()
+        for (uid in targetUids.filter { it.isNotEmpty() && it != fromUid }.distinct().take(10)) {
+            val notif = """{"fields":{"type":{"stringValue":"mention"},"serverId":{"stringValue":"${serverId.esc()}"},"serverName":{"stringValue":"${serverName.esc()}"},"fromUid":{"stringValue":"${fromUid.esc()}"},"fromName":{"stringValue":"${fromName.esc()}"},"text":{"stringValue":"${text.take(120).esc()}"},"timestamp":{"integerValue":"$ts"}}}"""
+            runCatching { request("POST", "$BASE/users/$uid/notifications", notif, idToken) }
+        }
+    }
+
+    /** Birden çok sunucunun son mesaj özetini TEK istekle (batchGet) getirir. */
+    suspend fun listServerSummaries(serverIds: List<String>, idToken: String): List<ServerSummary>? =
+        withContext(Dispatchers.IO) {
+            val ids = serverIds.filter { it.isNotBlank() }.distinct().take(10)
+            if (ids.isEmpty()) return@withContext emptyList()
+            val prefix = "projects/$PROJECT_ID/databases/(default)/documents/servers/"
+            val docs = ids.joinToString(",") { "\"$prefix$it\"" }
+            val body = """{"documents":[$docs],"mask":{"fieldPaths":["lastMsgAt","lastMsgUid","lastMsgUser","lastMsgText","name"]}}"""
+            val (code, text) = request("POST", "$BASE:batchGet", body, idToken)
+            if (code !in 200..299) return@withContext null
+            val items = runCatching { fsJson.decodeFromString<List<FsBatchItem>>(text) }.getOrNull()
+                ?: return@withContext null
+            items.mapNotNull { it.found }.map { d ->
+                val f = d.fields
+                ServerSummary(d.name.substringAfterLast("/"), f.str("name"), f.lng("lastMsgAt"),
+                    f.str("lastMsgUid"), f.str("lastMsgUser"), f.str("lastMsgText"))
+            }
+        }
 
     /** Fetches the latest messages (up to 50) from servers/{serverId}/messages. */
     suspend fun listMessages(serverId: String, idToken: String): List<ChatMessage> =
@@ -676,12 +770,25 @@ object FirestoreClient {
         photoURL: String,
         idToken: String,
     ) = withContext(Dispatchers.IO) {
-        val escapedName  = displayName.replace("\\", "\\\\").replace("\"", "\\\"")
-        val escapedPhoto = photoURL.replace("\\", "\\\\").replace("\"", "\\\"")
+        val escapedName  = displayName.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+        val escapedPhoto = photoURL.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
         val body = """{"fields":{"displayName":{"stringValue":"$escapedName"},"photoURL":{"stringValue":"$escapedPhoto"}}}"""
         val url  = "$BASE/users/$uid?updateMask.fieldPaths=displayName&updateMask.fieldPaths=photoURL"
         val (code, resp) = request("PATCH", url, body, idToken)
         if (code !in 200..299) throw Exception("Profil kaydedilemedi ($code): $resp")
+    }
+
+    /** users/{uid}.joinSoundId alanını günceller (boş = kaldır). */
+    suspend fun setUserJoinSound(uid: String, id: String, idToken: String) = withContext(Dispatchers.IO) {
+        val body = """{"fields":{"joinSoundId":{"stringValue":"${id.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")}"}}}"""
+        val (code, resp) = request("PATCH", "$BASE/users/$uid?updateMask.fieldPaths=joinSoundId", body, idToken)
+        if (code !in 200..299) throw Exception("Giriş sesi kaydedilemedi ($code): $resp")
+    }
+
+    /** Tek parçalık eki (örn. giriş sesi) siler; hatalar yok sayılır. */
+    suspend fun deleteAttachment(id: String, idToken: String) = withContext(Dispatchers.IO) {
+        runCatching { request("DELETE", "$ATTACH_BASE/${id}_0", idToken = idToken) }
+        Unit
     }
 
     suspend fun getUserProfile(uid: String, idToken: String): Triple<String, String, String>? =
@@ -730,6 +837,7 @@ object FirestoreClient {
         val f = doc.fields
         // Hem text hem imageUrl boşsa mesaj değildir
         if (f.str("text").isEmpty() && f.str("imageUrl").isEmpty()) return null
+        val isPoll = f.str("type") == "poll"
         return ChatMessage(
             id          = doc.name.substringAfterLast("/"),
             uid         = f.str("uid"),
@@ -742,8 +850,39 @@ object FirestoreClient {
             replyToUser = f.str("replyToUser"),
             replyToText = f.str("replyToText"),
             reactions   = parseReactions(f),
+            type        = if (isPoll) "poll" else "",
+            pollOptions = if (isPoll) f["pollOptions"]?.array?.values?.mapNotNull { it.string }.orEmpty() else emptyList(),
+            pollMulti   = isPoll && f.bool("pollMulti"),
+            pollEnds    = if (isPoll) f.lng("pollEnds") else 0L,
+            votes       = if (isPoll) parsePollVotes(f) else emptyMap(),
         )
     }
+
+    private fun parsePollVotes(f: Map<String, FsValue>): Map<String, List<Int>> {
+        val m = f["votes"]?.map?.fields ?: return emptyMap()
+        return m.mapNotNull { (uid, v) ->
+            val idx = v.array?.values?.mapNotNull { it.integer?.toIntOrNull() }.orEmpty()
+            if (idx.isEmpty()) null else uid to idx
+        }.toMap()
+    }
+
+    /**
+     * Ankette oy verir/geri çeker: yalnızca `votes.<uid>` alanını yazar (1 yazma, 0 okuma);
+     * başka kullanıcıların oylarını ezmez. [optionIdx] boşsa oy geri çekilir.
+     */
+    suspend fun votePoll(serverId: String, msgId: String, uid: String, optionIdx: List<Int>, idToken: String) =
+        withContext(Dispatchers.IO) {
+            fun String.esc() = replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+            val path = java.net.URLEncoder.encode("votes.`$uid`", "UTF-8")
+            val body = if (optionIdx.isEmpty()) """{"fields":{}}"""
+            else """{"fields":{"votes":{"mapValue":{"fields":{"${uid.esc()}":{"arrayValue":{"values":[${optionIdx.joinToString(",") { "{\"integerValue\":\"$it\"}" }}]}}}}}}}"""
+            val (code, resp) = request(
+                "PATCH",
+                "$BASE/servers/$serverId/messages/$msgId?updateMask.fieldPaths=$path&currentDocument.exists=true",
+                body, idToken,
+            )
+            if (code !in 200..299) throw Exception("Oy kaydedilemedi ($code): $resp")
+        }
 
     private fun parseReactions(f: Map<String, FsValue>): Map<String, List<String>> {
         val m = f["reactions"]?.map?.fields ?: return emptyMap()
@@ -754,7 +893,7 @@ object FirestoreClient {
     }
 
     private fun reactionsBody(r: Map<String, List<String>>): String {
-        fun String.esc() = replace("\\", "\\\\").replace("\"", "\\\"")
+        fun String.esc() = replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
         val inner = r.entries.joinToString(",") { (e, uids) ->
             "\"${e.esc()}\":{\"arrayValue\":{\"values\":[" + uids.joinToString(",") { "{\"stringValue\":\"${it.esc()}\"}" } + "]}}"
         }
@@ -817,14 +956,14 @@ object FirestoreClient {
         return values.mapNotNull { v ->
             val f   = v.map?.fields ?: return@mapNotNull null
             val uid = f.str("uid").takeIf { it.isNotEmpty() } ?: return@mapNotNull null
-            ActiveUser(uid, f.str("username"), f.str("color"), f.str("photoURL"))
+            ActiveUser(uid, f.str("username"), f.str("color"), f.str("photoURL"), joinSound = f.str("joinSound"))
         }
     }
 
     private fun buildActiveUsersBody(users: List<ActiveUser>): String {
-        fun String.esc() = replace("\\", "\\\\").replace("\"", "\\\"")
+        fun String.esc() = replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
         val values = users.joinToString(",") { u ->
-            """{"mapValue":{"fields":{"uid":{"stringValue":"${u.uid.esc()}"},"username":{"stringValue":"${u.username.esc()}"},"color":{"stringValue":"${u.color.esc()}"},"photoURL":{"stringValue":"${u.photoURL.esc()}"}}}}"""
+            """{"mapValue":{"fields":{"uid":{"stringValue":"${u.uid.esc()}"},"username":{"stringValue":"${u.username.esc()}"},"color":{"stringValue":"${u.color.esc()}"},"photoURL":{"stringValue":"${u.photoURL.esc()}"}${if (u.joinSound.isNotEmpty()) ""","joinSound":{"stringValue":"${u.joinSound.esc()}"}""" else ""}}}}"""
         }
         return """{"fields":{"activeUsers":{"arrayValue":{"values":[$values]}}}}"""
     }
@@ -840,7 +979,7 @@ object FirestoreClient {
         idToken: String,
     ): FsDocument? {
         val queryUrl    = "https://firestore.googleapis.com/v1/projects/$PROJECT_ID/databases/(default)/documents:runQuery"
-        val escapedVal  = value.replace("\\", "\\\\").replace("\"", "\\\"")
+        val escapedVal  = value.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
         val body = """
             {
               "structuredQuery": {
@@ -872,7 +1011,7 @@ object FirestoreClient {
         replyToUser: String = "",
         replyToText: String = "",
     ) = withContext(Dispatchers.IO) {
-        fun String.esc() = replace("\\", "\\\\").replace("\"", "\\\"")
+        fun String.esc() = replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
         val dmId = listOf(senderUid, recipientUid).sorted().joinToString("_")
         val imgField   = if (imageUrl.isNotBlank())   ",\"imageUrl\":{\"stringValue\":\"${imageUrl.esc()}\"}"   else ""
         val replyField = if (replyToId.isNotBlank())
@@ -890,6 +1029,43 @@ object FirestoreClient {
         }
         result
     }
+
+    /** DM "yazıyor..." işareti: dm_threads/{dmId} üzerinde t_<uid> alanı (updateMask ile). */
+    suspend fun setDmTyping(myUid: String, otherUid: String, idToken: String) = withContext(Dispatchers.IO) {
+        val dmId = listOf(myUid, otherUid).sorted().joinToString("_")
+        val body = """{"fields":{"t_$myUid":{"integerValue":"${System.currentTimeMillis()}"}}}"""
+        runCatching { request("PATCH", "$BASE/dm_threads/$dmId?updateMask.fieldPaths=t_$myUid", body, idToken) }
+    }
+
+    /** Karşı tarafın son yazma zamanı (ms), yoksa 0. */
+    suspend fun getDmTyping(myUid: String, otherUid: String, idToken: String): Long = withContext(Dispatchers.IO) {
+        val dmId = listOf(myUid, otherUid).sorted().joinToString("_")
+        val (code, text) = request("GET", "$BASE/dm_threads/$dmId?mask.fieldPaths=t_$otherUid", null, idToken)
+        if (code !in 200..299) return@withContext 0L
+        runCatching { fsJson.decodeFromString<FsDocument>(text).fields.lng("t_$otherUid") }.getOrDefault(0L)
+    }
+
+    /** Sunucu "yazıyor..." işareti: servers/{sid}/typing/{uid}. */
+    suspend fun setServerTyping(serverId: String, uid: String, username: String, idToken: String) = withContext(Dispatchers.IO) {
+        fun String.esc() = replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+        val body = """{"fields":{"uid":{"stringValue":"${uid.esc()}"},"username":{"stringValue":"${username.esc()}"},"at":{"integerValue":"${System.currentTimeMillis()}"}}}"""
+        runCatching { request("PATCH", "$BASE/servers/$serverId/typing/$uid", body, idToken) }
+    }
+
+    /** Son 10 sn içinde yazanlar: (uid, kullanıcı adı, zaman). */
+    suspend fun listServerTyping(serverId: String, idToken: String): List<Triple<String, String, Long>> =
+        withContext(Dispatchers.IO) {
+            val cutoff = System.currentTimeMillis() - 10_000L
+            val body = """{"structuredQuery":{"from":[{"collectionId":"typing"}],"where":{"fieldFilter":{"field":{"fieldPath":"at"},"op":"GREATER_THAN","value":{"integerValue":"$cutoff"}}},"limit":10}}"""
+            val (code, text) = request("POST", "$BASE/servers/$serverId:runQuery", body, idToken)
+            if (code !in 200..299) return@withContext emptyList()
+            runCatching { fsJson.decodeFromString<List<FsQueryItem>>(text) }.getOrNull()
+                ?.mapNotNull { it.document }?.mapNotNull { doc ->
+                    val f = doc.fields
+                    val uid = f.str("uid").takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+                    Triple(uid, f.str("username"), f.lng("at"))
+                } ?: emptyList()
+        }
 
     /** Gelen (henüz işlenmemiş) DM bildirimi. */
     data class DmNotif(
@@ -1026,7 +1202,7 @@ object FirestoreClient {
      * Sadece nickname alanını günceller — diğer alanları (furcordId, photoURL vb.) silmez.
      */
     suspend fun saveNicknameOnly(uid: String, nickname: String, idToken: String) = withContext(Dispatchers.IO) {
-        val escNic = nickname.replace("\\", "\\\\").replace("\"", "\\\"")
+        val escNic = nickname.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
         val body   = """{"fields":{"nickname":{"stringValue":"$escNic"}}}"""
         val url    = "$BASE/users/$uid?updateMask.fieldPaths=nickname"
         runCatching { request("PATCH", url, idToken = idToken, body = body) }
@@ -1040,9 +1216,9 @@ object FirestoreClient {
         uid: String, displayName: String, photoURL: String,
         furcordId: String, email: String, idToken: String, nickname: String = "",
     ) = withContext(Dispatchers.IO) {
-        val escN = displayName.replace("\\", "\\\\").replace("\"", "\\\"")
-        val escE = email.replace("\\", "\\\\").replace("\"", "\\\"")
-        val escNic = nickname.replace("\\", "\\\\").replace("\"", "\\\"")
+        val escN = displayName.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+        val escE = email.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+        val escNic = nickname.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
         val body = """{"fields":{
             "displayName":{"stringValue":"$escN"},
             "photoURL":{"stringValue":"$photoURL"},
@@ -1058,10 +1234,11 @@ object FirestoreClient {
     /** Kullanıcının sunucuda çevrimiçi olduğunu Firestore'a yazar (kalp atışı). */
     suspend fun upsertPresence(
         serverId: String, uid: String, username: String, photoURL: String, idToken: String,
+        game: String = "",
     ) = withContext(Dispatchers.IO) {
-        fun String.esc() = replace("\\", "\\\\").replace("\"", "\\\"")
+        fun String.esc() = replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
         val ts = System.currentTimeMillis()
-        val body = """{"fields":{"uid":{"stringValue":"${uid.esc()}"},"username":{"stringValue":"${username.esc()}"},"photoURL":{"stringValue":"${photoURL.esc()}"},"lastSeen":{"integerValue":"$ts"}}}"""
+        val body = """{"fields":{"uid":{"stringValue":"${uid.esc()}"},"username":{"stringValue":"${username.esc()}"},"photoURL":{"stringValue":"${photoURL.esc()}"},"game":{"stringValue":"${game.esc()}"},"lastSeen":{"integerValue":"$ts"}}}"""
         runCatching { request("PATCH", "$BASE/servers/$serverId/presence/$uid", body, idToken) }
     }
 
@@ -1077,7 +1254,7 @@ object FirestoreClient {
                 ?.mapNotNull { it.document }?.mapNotNull { doc ->
                     val f   = doc.fields
                     val uid = f.str("uid").takeIf { it.isNotEmpty() } ?: return@mapNotNull null
-                    ActiveUser(uid, f.str("username"), "#5865F2", f.str("photoURL"))
+                    ActiveUser(uid, f.str("username"), "#5865F2", f.str("photoURL"), f.str("game"))
                 } ?: emptyList()
         }
 
@@ -1159,6 +1336,8 @@ object FirestoreClient {
         val joinRequests: List<JoinRequestNotif>,
         val dms: List<DmNotif>,
         val maxTimestamp: Long,
+        val mentions: List<MentionNotif> = emptyList(),
+        val streamRequests: List<StreamRequestNotif> = emptyList(),
     )
 
     /**
@@ -1181,6 +1360,8 @@ object FirestoreClient {
             }
             val fr = mutableListOf<FriendRequest>(); val si = mutableListOf<ServerInviteNotif>()
             val jr = mutableListOf<JoinRequestNotif>(); val dm = mutableListOf<DmNotif>()
+            val mn = mutableListOf<MentionNotif>()
+            val sr = mutableListOf<StreamRequestNotif>()
             var maxTs = 0L
             for (doc in docs) {
                 val f = doc.fields
@@ -1197,13 +1378,21 @@ object FirestoreClient {
                         val uid = f.str("fromUid").takeIf { it.isNotEmpty() }
                         if (sid != null && uid != null) jr += JoinRequestNotif(sid, f.str("serverName"), uid, f.str("fromName"), f.lng("timestamp"))
                     }
+                    "mention" -> f.str("serverId").takeIf { it.isNotEmpty() }?.let {
+                        mn += MentionNotif(doc.name.substringAfterLast("/"), it, f.str("serverName"), f.str("fromUid"), f.str("fromName"), f.str("text"), f.lng("timestamp"))
+                    }
+                    "stream_request" -> f.str("fromUid").takeIf { it.isNotEmpty() }?.let {
+                        sr += StreamRequestNotif(it, f.str("fromName"), f.str("serverId"), f.str("serverName"), f.str("gameName"), f.lng("timestamp"))
+                    }
                     "dm" -> f.str("fromUid").takeIf { it.isNotEmpty() }?.let {
                         dm += DmNotif(doc.name.substringAfterLast("/"), it, f.str("fromName"), f.str("text"), f.bool("hasAttachment"), f.lng("timestamp"))
                     }
                 }
             }
             NotifBatch(fr.sortedByDescending { it.timestamp }, si.sortedByDescending { it.timestamp },
-                jr.sortedByDescending { it.timestamp }, dm.sortedBy { it.timestamp }, maxTs)
+                jr.sortedByDescending { it.timestamp }, dm.sortedBy { it.timestamp }, maxTs,
+                mentions = mn.sortedByDescending { it.timestamp },
+                streamRequests = sr.sortedByDescending { it.timestamp })
         }
 
     // ── Arkadaş profilleri: bellek önbelleği ─────────────────────────────────
@@ -1256,7 +1445,7 @@ object FirestoreClient {
 
     /** Sunucu görsel URL'sini günceller (sadece imageUrl alanını değiştirir). */
     suspend fun updateServerImage(serverId: String, imageUrl: String, idToken: String) = withContext(Dispatchers.IO) {
-        val escaped = imageUrl.replace("\\", "\\\\").replace("\"", "\\\"")
+        val escaped = imageUrl.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
         val body    = """{"fields":{"imageUrl":{"stringValue":"$escaped"}}}"""
         val url     = "$BASE/servers/$serverId?updateMask.fieldPaths=imageUrl"
         val (code, resp) = request("PATCH", url, body, idToken)
@@ -1310,7 +1499,7 @@ object FirestoreClient {
     suspend fun sendStreamChat(
         serverId: String, uid: String, username: String, photoURL: String, text: String, idToken: String,
     ) = withContext(Dispatchers.IO) {
-        fun String.esc() = replace("\\", "\\\\").replace("\"", "\\\"")
+        fun String.esc() = replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
         val body = """{"fields":{"uid":{"stringValue":"${uid.esc()}"},"username":{"stringValue":"${username.esc()}"},"photoURL":{"stringValue":""},"text":{"stringValue":"${text.take(500).esc()}"},"timestamp":{"integerValue":"${System.currentTimeMillis()}"}}}"""
         val (code, resp) = request("POST", "$BASE/servers/$serverId/streamChat", body, idToken)
         if (code !in 200..299) throw Exception("Mesaj gönderilemedi ($code): $resp")
@@ -1439,8 +1628,8 @@ object FirestoreClient {
     suspend fun sendFriendRequest(
         toUid: String, fromUid: String, fromName: String, furcordId: String, idToken: String,
     ) = withContext(Dispatchers.IO) {
-        val escN  = fromName.replace("\\", "\\\\").replace("\"", "\\\"")
-        val escId = furcordId.replace("\\", "\\\\").replace("\"", "\\\"")
+        val escN  = fromName.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+        val escId = furcordId.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
         val body  = """{"fields":{
             "type":{"stringValue":"friend_request"},
             "fromUid":{"stringValue":"$fromUid"},
@@ -1450,6 +1639,30 @@ object FirestoreClient {
         }}""".trimIndent()
         val (code, _) = request("PATCH", "$BASE/users/$toUid/notifications/$fromUid", idToken = idToken, body = body)
         if (code !in 200..299) throw Exception("HTTP $code")
+    }
+
+    /** "Yayın yap" isteği gönder — sabit belge kimliği sayesinde tekrarlar tek belgeyi ezer. */
+    suspend fun sendStreamRequest(
+        toUid: String, fromUid: String, fromName: String,
+        serverId: String, serverName: String, gameName: String, idToken: String,
+    ) = withContext(Dispatchers.IO) {
+        fun esc(s: String) = s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+        val body = """{"fields":{
+            "type":{"stringValue":"stream_request"},
+            "fromUid":{"stringValue":"$fromUid"},
+            "fromName":{"stringValue":"${esc(fromName)}"},
+            "serverId":{"stringValue":"${esc(serverId)}"},
+            "serverName":{"stringValue":"${esc(serverName)}"},
+            "gameName":{"stringValue":"${esc(gameName.take(60))}"},
+            "timestamp":{"integerValue":"${System.currentTimeMillis()}"}
+        }}""".trimIndent()
+        val (code, _) = request("PATCH", "$BASE/users/$toUid/notifications/streamreq_$fromUid", idToken = idToken, body = body)
+        if (code !in 200..299) throw Exception("HTTP $code")
+    }
+
+    suspend fun removeStreamRequest(myUid: String, fromUid: String, idToken: String) = withContext(Dispatchers.IO) {
+        runCatching { request("DELETE", "$BASE/users/$myUid/notifications/streamreq_$fromUid", idToken = idToken) }
+        Unit
     }
 
     /** Gelen arkadaşlık isteklerini listeler. */
@@ -1485,8 +1698,8 @@ object FirestoreClient {
         toUid: String, serverId: String, serverName: String,
         fromUid: String, fromName: String, idToken: String,
     ) = withContext(Dispatchers.IO) {
-        val escS = serverName.replace("\\", "\\\\").replace("\"", "\\\"")
-        val escN = fromName.replace("\\", "\\\\").replace("\"", "\\\"")
+        val escS = serverName.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+        val escN = fromName.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
         val body = """{"fields":{
             "type":{"stringValue":"server_invite"},
             "serverId":{"stringValue":"$serverId"},

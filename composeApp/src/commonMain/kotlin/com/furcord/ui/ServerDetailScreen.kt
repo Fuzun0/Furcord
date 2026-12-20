@@ -39,6 +39,12 @@ import com.furcord.auth.MessageStore
 import com.furcord.auth.VoicePeer
 import com.furcord.auth.VoiceChannel
 import com.furcord.voice.VoiceEngine
+import com.furcord.voice.AudioDevices
+import androidx.compose.material.icons.filled.ArrowDropDown
+import com.furcord.auth.AppPrefs
+import com.furcord.auth.TYPING_DISPLAY_TTL_MS
+import com.furcord.auth.TYPING_HOT_WINDOW_MS
+import com.furcord.platform.GameActivity
 import com.furcord.screenshare.ScreenShareManager
 import com.furcord.screenshare.StreamAudioPrefs
 import com.furcord.screenshare.StreamViewerComposable
@@ -46,6 +52,7 @@ import com.furcord.screenshare.PiPStreamWindow
 import androidx.compose.foundation.Image
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Fullscreen
 import androidx.compose.material.icons.filled.Minimize
@@ -56,7 +63,9 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.zIndex
 import androidx.compose.ui.draw.alpha
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.ui.input.pointer.pointerHoverIcon
+import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.layout.boundsInWindow
@@ -215,6 +224,8 @@ private fun PanelIconBtn(
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+private val streamRequestCooldown = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
 // Unified user context menu (right-click on any user in grid or sidebar)
 // ─────────────────────────────────────────────────────────────────────────────
 @Composable
@@ -225,11 +236,13 @@ private fun UserContextMenu(
     showVolSlider: Boolean,
     onToggleVol: () -> Unit,
     onVolumeChange: (Float) -> Unit,
+    onVolumeChangeFinished: () -> Unit = {},
     onDismiss: () -> Unit,
     onMessage: () -> Unit,
     onAddFriend: () -> Unit,
     onKick: (() -> Unit)?,
     onWatchStream: (() -> Unit)? = null,
+    onRequestStream: (() -> Unit)? = null,
 ) {
     DropdownMenu(
         expanded         = true,
@@ -245,6 +258,13 @@ private fun UserContextMenu(
             text    = { Text("➕ Arkadaş Ekle", color = AppColors.TextSecondary, fontSize = 13.sp) },
             onClick = onAddFriend,
         )
+        if (onRequestStream != null) {
+            HorizontalDivider(color = AppColors.BgSidebar)
+            DropdownMenuItem(
+                text    = { Text("📺 Yayın İste", color = AppColors.TextSecondary, fontSize = 13.sp) },
+                onClick = onRequestStream,
+            )
+        }
         HorizontalDivider(color = AppColors.BgSidebar)
         // Ses seviyesi
         DropdownMenuItem(
@@ -266,7 +286,8 @@ private fun UserContextMenu(
                     Column(modifier = Modifier.width(200.dp)) {
                         Slider(
                             value          = volume,
-                            onValueChange  = onVolumeChange,
+                            onValueChange  = { v -> onVolumeChange(if (kotlin.math.abs(v - 1f) < 0.04f) 1f else v) },
+                            onValueChangeFinished = onVolumeChangeFinished,
                             valueRange     = 0f..2f,
                             modifier       = Modifier.fillMaxWidth().height(28.dp),
                             colors         = SliderDefaults.colors(
@@ -488,6 +509,7 @@ private fun ChannelRow(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f, fill = false),
                     )
+                    GameBadge(u.game, 13.dp)
                     if (u.uid in liveUids) {
                         Box(
                             modifier = Modifier
@@ -510,53 +532,37 @@ private fun ChannelRow(
 // Voice connected bar
 // ─────────────────────────────────────────────────────────────────────────────
 @Composable
-private fun VoiceConnectedBar(channelName: String, onDisconnect: () -> Unit) {
-    Column(
+private fun VoiceConnectedBar(channelName: String, onDisconnect: () -> Unit, actions: @Composable () -> Unit = {}) {
+    Row(
         modifier = Modifier
             .fillMaxWidth()
+            .padding(start = 8.dp, end = 8.dp, top = 8.dp)
+            .clip(RoundedCornerShape(Radius.Medium))
             .background(AppColors.BgDark)
-            .padding(horizontal = 12.dp, vertical = 8.dp),
+            .padding(start = 12.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(8.dp)
-                        .clip(CircleShape)
-                        .background(AppColors.Online),
-                )
+        Column(Modifier.weight(1f)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Box(Modifier.size(8.dp).clip(CircleShape).background(AppColors.Online))
                 Text(
-                    text = "Ses Bağlantısı Kuruldu",
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = AppColors.Online,
+                    text = "Ses Bağlantısı", fontSize = 12.sp, fontWeight = FontWeight.Bold,
+                    color = AppColors.Online, maxLines = 1, overflow = TextOverflow.Ellipsis,
                 )
             }
-            Button(
-                onClick = onDisconnect,
-                colors = ButtonDefaults.buttonColors(containerColor = AppColors.Danger, contentColor = Color.White),
-                shape = RoundedCornerShape(6.dp),
-                modifier = Modifier.height(28.dp),
-                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
-            ) {
-                Icon(Icons.Filled.CallEnd, null, modifier = Modifier.size(14.dp))
-                Spacer(Modifier.width(4.dp))
-                Text("Bağlantıyı Kes", fontSize = 11.sp, fontWeight = FontWeight.Bold)
-            }
+            Text(
+                text = channelName, fontSize = 11.sp, color = AppColors.TextMuted,
+                maxLines = 1, overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(start = 14.dp),
+            )
         }
-        Text(
-            text = channelName,
-            fontSize = 12.sp,
-            color = AppColors.TextMuted,
-            modifier = Modifier.padding(start = 14.dp, top = 2.dp),
-        )
+        Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+            actions()
+            PanelIconButton(
+                icon = Icons.Filled.CallEnd, contentDescription = "Bağlantıyı Kes", tooltip = "Bağlantıyı Kes",
+                onClick = onDisconnect, tint = Color.White, activeBg = AppColors.Danger,
+            )
+        }
     }
 }
 
@@ -575,6 +581,7 @@ private fun MessageRow(
     repliedMsg: ChatMessage? = null,
     myUid: String = "",
     onReact: (ChatMessage, String) -> Unit = { _, _ -> },
+    onVote: (ChatMessage, Int) -> Unit = { _, _ -> },
 ) {
     var showEmoji by remember { mutableStateOf(false) }
     val timeStr = remember(msg.timestamp) {
@@ -655,9 +662,15 @@ private fun MessageRow(
                             Text(timeStr, fontSize = 11.sp, color = AppColors.TextTimestamp)
                         }
                     }
-                    if (msg.text.isNotBlank()) {
-                        Text(msg.text, fontSize = 14.sp, lineHeight = 20.sp,
+                    if (msg.type == "poll") {
+                        Text("📊 ${msg.text}", fontSize = 14.sp, lineHeight = 20.sp,
+                            fontWeight = FontWeight.Bold, color = AppColors.TextPrimary)
+                        Spacer(Modifier.height(2.dp))
+                        PollCard(msg, myUid, onVote = { onVote(msg, it) })
+                    } else if (msg.text.isNotBlank()) {
+                        LinkifiedText(msg.text, fontSize = 14.sp, lineHeight = 20.sp,
                             color = AppColors.TextSecondary)
+                        if (!msg.id.startsWith("pending-")) LinkPreviewCard(msg.text)
                     }
                     if (msg.imageUrl.isNotBlank()) {
                         Spacer(Modifier.height(4.dp))
@@ -921,10 +934,15 @@ fun ServerDetailScreen(
     // Chat state — önbellekten başla, re-entry'de mesajlar kaybolmasın
     var messages      by remember { mutableStateOf(MessageStore.get(serverId)) }
     var messageText   by remember { mutableStateOf("") }
+    var typingNames   by remember(serverId) { mutableStateOf<List<String>>(emptyList()) }
+    var typingUntil   by remember { mutableStateOf(0L) }
+    var lastActivity  by remember { mutableStateOf(0L) }
+    val typingThrottle = remember(serverId) { com.furcord.auth.TypingThrottle() }
     var replyingTo    by remember { mutableStateOf<ChatMessage?>(null) }
     var sendingMsg    by remember { mutableStateOf(false) }
     var sendingImage  by remember { mutableStateOf(false) }
     var attachError   by remember { mutableStateOf("") }
+    var dropHover     by remember { mutableStateOf(false) }
     val listState     = rememberLazyListState()
 
     // Profile dialog
@@ -965,6 +983,7 @@ fun ServerDetailScreen(
     var members           by remember { mutableStateOf<List<ActiveUser>>(emptyList()) }
     // Kanal oluşturma / silme diyalogları
     var showCreateChannel by remember { mutableStateOf(false) }
+    var showPollDialog by remember { mutableStateOf(false) }
     var channelToDelete   by remember { mutableStateOf<VoiceChannel?>(null) }
     var memberToKick      by remember { mutableStateOf<ActiveUser?>(null) }
     // Ses kanalları listesi sağ tık menüsü (sahip)
@@ -985,6 +1004,7 @@ fun ServerDetailScreen(
     var wasKicked         by remember { mutableStateOf(false) }
     // Çevrimiçi üyeler (presence)
     var presenceUsers     by remember { mutableStateOf<List<ActiveUser>>(emptyList()) }
+    val myGame by GameActivity.current.collectAsState()
     // Sunucu kapak görseli URL'si
     val serverImageUrl = ServerIcons.urls[serverId] ?: ""
     // Konuşma göstergesi — uidHash kümesi
@@ -1017,12 +1037,31 @@ fun ServerDetailScreen(
     val latestChannelUsers  by rememberUpdatedState(channelUsers)
 
     val displayNickname = currentUser.nickname.ifEmpty { currentUser.displayName.ifEmpty { currentUser.email } }
+    // "Yayın yap" isteği: hedef başına 60 sn bekleme (spam önleme)
+    val requestStream: (ActiveUser, String) -> Unit = { target, game ->
+        val now = System.currentTimeMillis()
+        if (now - (streamRequestCooldown[target.uid] ?: 0L) >= 60_000L) {
+            streamRequestCooldown[target.uid] = now
+            scope.launch {
+                runCatching {
+                    FirestoreClient.sendStreamRequest(
+                        toUid = target.uid, fromUid = currentUser.uid, fromName = displayNickname,
+                        serverId = serverId, serverName = serverName, gameName = game,
+                        idToken = currentUser.idToken,
+                    )
+                }.onFailure { streamRequestCooldown.remove(target.uid) }
+            }
+        }
+    }
 
+    // AppPrefs dosyadan okur: her recompose'ta değil, yalnızca ayarlar diyaloğu değişince yeniden oku
+    val myJoinSoundId = remember(showProfileDialog, currentUser.uid) { AppPrefs.getJoinSoundId(currentUser.uid) }
     val userEntry = ActiveUser(
         uid      = currentUser.uid,
         username = displayNickname,
         color    = "#5865F2",
         photoURL = currentUser.photoURL,
+        joinSound = myJoinSoundId,
     )
 
     // Profile settings dialog
@@ -1264,12 +1303,29 @@ fun ServerDetailScreen(
                 }
                 // Join/leave ses efektleri — ilk poll'da ses çalma
                 if (!firstPoll) {
-                    for (chId in newUsers.keys) {
+                    // Yalnızca bağlı olunan ses kanalı için (spam olmasın)
+                    val chId = connectedChannelId
+                    if (chId != null) {
                         val oldUids = (prevUsers[chId] ?: emptyList()).map { it.uid }.toSet()
                         val newUids = (newUsers[chId] ?: emptyList()).map { it.uid }.toSet()
                         val joined  = newUids - oldUids - currentUser.uid
                         val left    = oldUids - newUids - currentUser.uid
-                        if (joined.isNotEmpty()) com.furcord.platform.SoundEffect.playJoin()
+                        if (joined.isNotEmpty()) {
+                            // Özel giriş sesi: en çok bir klip/poll, 3'ten fazla kişi birden girerse varsayılan çan (spam)
+                            val custom = if (joined.size <= 3 && !AppPrefs.muteCustomJoinSounds)
+                                (newUsers[chId] ?: emptyList()).firstOrNull {
+                                    it.uid in joined && it.joinSound.isNotEmpty() && !AppPrefs.isJoinSoundMuted(it.uid)
+                                }
+                            else null
+                            if (custom != null) {
+                                val token = currentUser.idToken
+                                launch(Dispatchers.IO) {
+                                    val clip = com.furcord.voice.JoinSounds.fetchCached(custom.joinSound, token)
+                                    if (clip != null) com.furcord.voice.JoinSounds.play(clip)
+                                    else com.furcord.platform.SoundEffect.playJoin()
+                                }
+                            } else com.furcord.platform.SoundEffect.playJoin()
+                        }
                         if (left.isNotEmpty())   com.furcord.platform.SoundEffect.playLeave()
                     }
                 }
@@ -1302,6 +1358,8 @@ fun ServerDetailScreen(
                     val visible  = com.furcord.ui.Notifier.windowFocused &&
                         com.furcord.ui.Notifier.visibleServerId == serverId && showTextChannel
                     if (incoming.isNotEmpty() && !visible) {
+                        // Ekstra okuma yok: zaten çekilen mesajlar okunmamış özetine işlenir
+                        com.furcord.auth.ServerUnreadRepository.onLocalIncoming(serverId, serverName, incoming)
                         val m = incoming.last()
                         val body = m.text.ifBlank { "📎 Bir dosya gönderdi" } +
                             if (incoming.size > 1) "  (+${incoming.size - 1} mesaj)" else ""
@@ -1327,8 +1385,40 @@ fun ServerDetailScreen(
                     if (wasAtBottom) listState.animateScrollToItem(withPending.size - 1)
                 }
             } catch (_: Exception) {}
-            delay(msgBackoff.next(newMsgsArrived))
+            // Sohbet şu an görünüyorsa bu sunucu okundu sayılır (yalnızca değişimde yazar)
+            if (com.furcord.ui.Notifier.windowFocused &&
+                com.furcord.ui.Notifier.visibleServerId == serverId && showTextChannel) {
+                com.furcord.auth.ServerUnreadRepository.markRead(serverId)
+            }
+            // "yazıyor..." okuması: yalnızca odaktayken, kanal görünürken ve başka çevrimiçi biri varken (+1 okuma/tur)
+            val typingVisible = com.furcord.ui.Notifier.windowFocused &&
+                com.furcord.ui.Notifier.visibleServerId == serverId && showTextChannel &&
+                presenceUsers.any { it.uid != currentUser.uid }
+            if (typingVisible) {
+                val rows = runCatching { FirestoreClient.listServerTyping(serverId, currentUser.idToken) }.getOrDefault(emptyList())
+                val nowMs = System.currentTimeMillis()
+                val names = rows.filter { (uid, _, at) ->
+                    uid != currentUser.uid && nowMs - at < TYPING_DISPLAY_TTL_MS &&
+                        messages.none { it.uid == uid && it.timestamp >= at }
+                }.map { it.second.ifBlank { "Birisi" } }
+                typingNames = names
+                typingUntil = nowMs + TYPING_DISPLAY_TTL_MS
+                if (names.isNotEmpty()) lastActivity = nowMs
+            } else if (typingNames.isNotEmpty()) {
+                typingNames = emptyList()
+            }
+            if (newMsgsArrived) lastActivity = System.currentTimeMillis()
+            val hot = System.currentTimeMillis() - lastActivity < TYPING_HOT_WINDOW_MS
+            val next = msgBackoff.next(newMsgsArrived || typingNames.isNotEmpty())
+            delay(if (hot) minOf(next, 4_000L) else next)
         }
+    }
+
+    // Ağ kullanmadan süre dolunca "yazıyor..." kaybolsun
+    LaunchedEffect(typingUntil) {
+        val w = typingUntil - System.currentTimeMillis()
+        if (w > 0) delay(w)
+        if (System.currentTimeMillis() >= typingUntil) typingNames = emptyList()
     }
 
     // ── Yukarı kaydırınca eski mesajlar (cursor tabanlı sayfalama: timestamp < en eski) ──
@@ -1368,7 +1458,8 @@ fun ServerDetailScreen(
     LaunchedEffect(serverId, currentUser.uid) {
         while (true) {
             runCatching {
-                FirestoreClient.upsertPresence(serverId, currentUser.uid, displayNickname, currentUser.photoURL, currentUser.idToken)
+                FirestoreClient.upsertPresence(serverId, currentUser.uid, displayNickname, currentUser.photoURL, currentUser.idToken,
+                    game = if (AppPrefs.showGameActivity) GameActivity.current.value else "")
             }
             delay(30_000)
         }
@@ -1775,6 +1866,44 @@ fun ServerDetailScreen(
     }
 
     // ── Send image ────────────────────────────────────────────────────────────
+    suspend fun sendFilesSequential(files: List<File>) {
+        withContext(Dispatchers.Main) { sendingImage = true }
+        val pendingIds = mutableSetOf<String>()
+        try {
+            val base = System.currentTimeMillis()
+            files.forEachIndexed { idx, f ->
+                if (!f.exists() || f.isDirectory) return@forEachIndexed
+                // Küçük görseller mesaja gömülür, video/büyük dosyalar parçalı yüklenir
+                val attUrl = com.furcord.download.Attachments.prepare(f, currentUser.idToken)
+                val pid = "img-pending-$base-$idx"
+                val optimistic = ChatMessage(
+                    id = pid,
+                    uid = currentUser.uid, username = displayNickname,
+                    photoURL = currentUser.photoURL, text = "",
+                    timestamp = System.currentTimeMillis(), imageUrl = attUrl,
+                )
+                pendingIds += pid
+                withContext(Dispatchers.Main) { messages = messages + optimistic }
+                FirestoreClient.sendMessage(
+                    serverId = serverId, uid = currentUser.uid,
+                    username = displayNickname, photoURL = currentUser.photoURL,
+                    text = "", idToken = currentUser.idToken,
+                    imageUrl = attUrl,
+                )
+            }
+            val fetched = FirestoreClient.listMessages(serverId, currentUser.idToken)
+            withContext(Dispatchers.Main) {
+                if (fetched.isNotEmpty()) { messages = fetched; MessageStore.set(serverId, fetched) }
+            }
+        } catch (e: Exception) {
+            withContext(Dispatchers.Main) {
+                messages = messages.filter { it.id !in pendingIds }
+                attachError = e.message ?: "Dosya gönderilemedi."
+            }
+        }
+        withContext(Dispatchers.Main) { sendingImage = false }
+    }
+
     fun sendImage() {
         if (sendingImage) return
         scope.launch(Dispatchers.IO) {
@@ -1783,36 +1912,20 @@ fun ServerDetailScreen(
             val selectedFile = dialog.directory?.let { dir ->
                 dialog.file?.let { name -> java.io.File(dir, name) }
             } ?: return@launch
-            if (!selectedFile.exists()) return@launch
-            withContext(Dispatchers.Main) { sendingImage = true }
-            try {
-                // Küçük görseller mesaja gömülür, video/büyük dosyalar parçalı yüklenir
-                val attUrl = com.furcord.download.Attachments.prepare(selectedFile, currentUser.idToken)
-                val now = System.currentTimeMillis()
-                val optimistic = ChatMessage(
-                    id = "img-pending-$now",
-                    uid = currentUser.uid, username = displayNickname,
-                    photoURL = currentUser.photoURL, text = "",
-                    timestamp = now, imageUrl = attUrl,
-                )
-                withContext(Dispatchers.Main) { messages = messages + optimistic }
-                FirestoreClient.sendMessage(
-                    serverId = serverId, uid = currentUser.uid,
-                    username = displayNickname, photoURL = currentUser.photoURL,
-                    text = "", idToken = currentUser.idToken,
-                    imageUrl = attUrl,
-                )
-                val fetched = FirestoreClient.listMessages(serverId, currentUser.idToken)
-                withContext(Dispatchers.Main) {
-                    if (fetched.isNotEmpty()) { messages = fetched; MessageStore.set(serverId, fetched) }
-                }
-            } catch (e: Exception) {
-                withContext(Dispatchers.Main) {
-                    messages = messages.filter { !it.id.startsWith("img-pending-") }
-                    attachError = e.message ?: "Dosya gönderilemedi."
-                }
-            }
-            withContext(Dispatchers.Main) { sendingImage = false }
+            sendFilesSequential(listOf(selectedFile))
+        }
+    }
+
+    fun sendDroppedFiles(files: List<File>) {
+        if (sendingImage) { attachError = "Önceki dosya gönderiliyor, lütfen bekleyin."; return }
+        if (files.any { it.isDirectory }) { attachError = "Klasörler gönderilemez."; return }
+        val list = files.filter { it.exists() }
+        if (list.isEmpty()) return
+        if (list.size > 5) { attachError = "Bir seferde en fazla 5 dosya gönderilebilir."; return }
+        sendingImage = true
+        scope.launch(Dispatchers.IO) {
+            try { sendFilesSequential(list) }
+            finally { withContext(Dispatchers.Main) { sendingImage = false } }
         }
     }
 
@@ -1836,6 +1949,8 @@ fun ServerDetailScreen(
         )
         messages = messages + optimistic
         messageText = ""
+        typingThrottle.reset()
+        lastActivity = now
         replyingTo  = null
         scope.launch { listState.animateScrollToItem((messages.size - 1).coerceAtLeast(0)) }
         scope.launch {
@@ -1852,6 +1967,15 @@ fun ServerDetailScreen(
                     replyToUser = reply?.username ?: "",
                     replyToText = quotePreviewText(reply?.text ?: "", reply?.imageUrl ?: "").take(120),
                 )
+                // @bahsetme: anılan üyelere bildirim yaz (alıcı başına 1 yazma, ek okuma yok)
+                if (txt.contains('@')) {
+                    val targets = members.filter { it.uid != currentUser.uid && it.username.isNotBlank() &&
+                        com.furcord.auth.ServerUnreadRepository.mentions(txt, listOf(it.username)) }.map { it.uid }
+                    if (targets.isNotEmpty()) runCatching {
+                        FirestoreClient.sendMentionNotifs(targets, serverId, serverName, currentUser.uid,
+                            displayNickname, txt, currentUser.idToken)
+                    }
+                }
                 // Gönderim başarılı: cache'i hemen güncelle (optimistik mesaj dahil)
                 // Kullanıcı Firestore fetch gelmeden önce ayrılırsa bile mesaj kaybolmaz
                 MessageStore.set(serverId, messages)
@@ -1888,6 +2012,62 @@ fun ServerDetailScreen(
         }
     }
 
+    // ── Anket: gönder / oy ver ────────────────────────────────────────────────
+    fun sendPoll(question: String, options: List<String>, multi: Boolean, durationMs: Long) {
+        val now = System.currentTimeMillis()
+        val ends = if (durationMs > 0) now + durationMs else 0L
+        val optimistic = ChatMessage(
+            id = "pending-$now", uid = currentUser.uid, username = displayNickname,
+            photoURL = currentUser.photoURL, text = question, timestamp = now,
+            type = "poll", pollOptions = options, pollMulti = multi, pollEnds = ends,
+        )
+        messages = messages + optimistic
+        lastActivity = now
+        scope.launch { listState.animateScrollToItem((messages.size - 1).coerceAtLeast(0)) }
+        scope.launch {
+            try {
+                FirestoreClient.sendMessage(
+                    serverId = serverId, uid = currentUser.uid, username = displayNickname,
+                    photoURL = currentUser.photoURL, text = question, idToken = currentUser.idToken,
+                    pollOptions = options, pollMulti = multi, pollEnds = ends,
+                )
+                val fetched = FirestoreClient.listMessages(serverId, currentUser.idToken)
+                if (fetched.isNotEmpty()) {
+                    messages = fetched
+                    MessageStore.set(serverId, fetched)
+                    listState.animateScrollToItem(fetched.size - 1)
+                }
+            } catch (_: Exception) {
+                messages = messages.filter { it.id != optimistic.id }
+            }
+        }
+    }
+
+    fun voteTo(msg: ChatMessage, idx: Int) {
+        if (msg.id.startsWith("pending-")) return
+        if (msg.pollEnds > 0 && System.currentTimeMillis() >= msg.pollEnds) return
+        val cur = msg.votes[currentUser.uid].orEmpty()
+        val next = if (msg.pollMulti) (if (idx in cur) cur - idx else (cur + idx).sorted())
+                   else (if (cur == listOf(idx)) emptyList() else listOf(idx))
+        fun apply(id: String, v: List<Int>) {
+            messages = messages.map {
+                if (it.id == id) it.copy(votes = if (v.isEmpty()) it.votes - currentUser.uid else it.votes + (currentUser.uid to v)) else it
+            }
+        }
+        apply(msg.id, next)
+        scope.launch {
+            runCatching { FirestoreClient.votePoll(serverId, msg.id, currentUser.uid, next, currentUser.idToken) }
+                .onFailure { apply(msg.id, cur) }
+        }
+    }
+
+    if (showPollDialog) {
+        CreatePollDialog(
+            onDismiss = { showPollDialog = false },
+            onCreate = { q, o, m, d -> showPollDialog = false; sendPoll(q, o, m, d) },
+        )
+    }
+
     // Başkalarının tepkilerini tazele (son 30 mesaj, yalnızca sohbet görünürken ve pencere odaktayken)
     LaunchedEffect(serverId, "reactionsRefresh") {
         while (true) {
@@ -1895,8 +2075,8 @@ fun ServerDetailScreen(
             if (!showTextChannel || !com.furcord.ui.Notifier.windowFocused) continue
             runCatching {
                 val fresh = FirestoreClient.listRecentMessages(serverId, 30, currentUser.idToken).associateBy { it.id }
-                if (fresh.isNotEmpty() && messages.any { m -> fresh[m.id]?.let { it.reactions != m.reactions } == true }) {
-                    messages = messages.map { m -> fresh[m.id]?.let { m.copy(reactions = it.reactions) } ?: m }
+                if (fresh.isNotEmpty() && messages.any { m -> fresh[m.id]?.let { it.reactions != m.reactions || it.votes != m.votes } == true }) {
+                    messages = messages.map { m -> fresh[m.id]?.let { m.copy(reactions = it.reactions, votes = it.votes) } ?: m }
                 }
             }
         }
@@ -1995,6 +2175,8 @@ fun ServerDetailScreen(
     val displayName      = displayNickname
     val initial          = displayName.firstOrNull()?.uppercaseChar() ?: '?'
 
+    var sidebarWidth by remember { mutableStateOf(AppPrefs.sidebarWidthDp) }
+    val sidebarDensity = androidx.compose.ui.platform.LocalDensity.current.density
     Box(modifier = Modifier.fillMaxSize().onGloballyPositioned { rootOffset = it.positionInWindow() }) {
     Row(modifier = Modifier.fillMaxSize()) {
 
@@ -2002,7 +2184,7 @@ fun ServerDetailScreen(
         Box {
         Column(
             modifier = Modifier
-                .width(240.dp)
+                .width(sidebarWidth.dp)
                 .fillMaxHeight()
                 .background(AppColors.BgSidebar),
         ) {
@@ -2034,6 +2216,12 @@ fun ServerDetailScreen(
                     onJoinServer = { sid, sname ->
                         com.furcord.auth.RecentServers.save(sid, sname)
                         onJoinServer?.invoke(sid, sname)
+                    },
+                    onOpenServer = { sid, sname ->
+                        if (sid != serverId) {
+                            com.furcord.auth.RecentServers.save(sid, sname)
+                            onJoinServer?.invoke(sid, sname)
+                        }
                     },
                 )
              
@@ -2171,7 +2359,11 @@ fun ServerDetailScreen(
                             channel          = ch,
                             isConnected      = connectedChannelId == ch.id,
                             isSelected       = selectedChannelId == ch.id,
-                            activeUsers      = channelUsers[ch.id] ?: emptyList(),
+                            activeUsers      = (channelUsers[ch.id] ?: emptyList()).map { u ->
+                                val g = if (u.uid == currentUser.uid) (if (AppPrefs.showGameActivity) myGame else "")
+                                        else presenceUsers.firstOrNull { it.uid == u.uid }?.game.orEmpty()
+                                if (g == u.game) u else u.copy(game = g)
+                            },
                             currentUid       = currentUser.uid,
                             onClick          = { joinChannel(ch) },
                             onUserRightClick = { u -> contextMenuUser = u; showVolumeSlider = false },
@@ -2242,6 +2434,32 @@ fun ServerDetailScreen(
                 VoiceConnectedBar(
                     channelName  = connectedChannel.name,
                     onDisconnect = { leaveChannel() },
+                    actions = {
+                        Box {
+                            PanelIconButton(
+                                icon = if (isScreenSharing) Icons.Outlined.StopScreenShare else Icons.Outlined.ScreenShare,
+                                contentDescription = if (isScreenSharing) "Yayın seçenekleri" else "Ekranı Paylaş",
+                                tooltip = if (isScreenSharing) "Yayın Seçenekleri" else "Ekranı Paylaş",
+                                onClick = { if (isScreenSharing) showShareMenu = true else showSharePicker = true },
+                                tint = Color.White,
+                                activeBg = if (isScreenSharing) AppColors.Danger else AppColors.Accent,
+                            )
+                            DropdownMenu(expanded = showShareMenu, onDismissRequest = { showShareMenu = false }) {
+                                DropdownMenuItem(
+                                    text = { Text("Pencere değiştir") },
+                                    onClick = { showShareMenu = false; showSharePicker = true },
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Yayını durdur", color = AppColors.Danger) },
+                                    onClick = {
+                                        showShareMenu = false
+                                        ScreenShareManager.stop()
+                                        isScreenSharing = false
+                                    },
+                                )
+                            }
+                        }
+                    },
                 )
             }
 
@@ -2252,72 +2470,47 @@ fun ServerDetailScreen(
                 .padding(8.dp)
                 .clip(RoundedCornerShape(Radius.Medium))
                 .background(AppColors.BgDark)
-                .padding(horizontal = 8.dp)
-                .height(48.dp),
+                .padding(horizontal = 8.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             UserAvatar(
-                displayName = displayName, photoURL = currentUser.photoURL, size = 30,
+                displayName = displayName, photoURL = currentUser.photoURL, size = 32,
                 modifier = Modifier.clickable { showProfileDialog = true },
             )
             Column(Modifier.weight(1f).clickable { showProfileDialog = true }) {
                 Text(displayName, fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
                     color = AppColors.TextPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text("Çevrimiçi", fontSize = 11.sp, color = AppColors.Online)
+                Text("Çevrimiçi", fontSize = 11.sp, color = AppColors.Online, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
-            // Ekran paylaşımı — sadece ses kanalına bağlıyken; renkli zemin ile ayırt edilir
-            if (connectedChannelId != null) {
-                Box {
-                    IconButton(
-                        onClick = {
-                            if (isScreenSharing) {
-                                showShareMenu = true     // Pencere değiştir / Yayını durdur
-                            } else {
-                                showSharePicker = true   // kaynak + kalite seç
-                            }
-                        },
-                        modifier = Modifier
-                            .size(30.dp)
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(if (isScreenSharing) AppColors.Danger else AppColors.Accent),
-                    ) {
-                        Icon(
-                            if (isScreenSharing) Icons.Outlined.StopScreenShare else Icons.Outlined.ScreenShare,
-                            if (isScreenSharing) "Yayın seçenekleri" else "Ekranı Paylaş",
-                            tint = Color.White,
-                            modifier = Modifier.size(18.dp),
-                        )
-                    }
-                    DropdownMenu(expanded = showShareMenu, onDismissRequest = { showShareMenu = false }) {
-                        DropdownMenuItem(
-                            text = { Text("Pencere değiştir") },
-                            onClick = { showShareMenu = false; showSharePicker = true },
-                        )
-                        DropdownMenuItem(
-                            text = { Text("Yayını durdur", color = AppColors.Danger) },
-                            onClick = {
-                                showShareMenu = false
-                                ScreenShareManager.stop()
-                                isScreenSharing = false
-                            },
-                        )
-                    }
-                }
-            }
-            IconButton(onClick = { isMuted = !isMuted }, modifier = Modifier.size(30.dp)) {
-                Icon(
-                    if (isMuted) Icons.Outlined.MicOff else Icons.Outlined.Mic, "Mikrofon",
+            // Mikrofon + cihaz oku tek hap
+            Row(
+                modifier = Modifier.clip(RoundedCornerShape(8.dp))
+                    .background(if (isMuted) AppColors.Danger.copy(alpha = 0.15f) else Color.Transparent),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                PanelIconButton(
+                    icon = if (isMuted) Icons.Outlined.MicOff else Icons.Outlined.Mic,
+                    contentDescription = "Mikrofon",
+                    tooltip = if (isMuted) "Mikrofonu Aç" else "Mikrofonu Kapat",
+                    onClick = { isMuted = !isMuted },
                     tint = if (isMuted) AppColors.Danger else AppColors.TextMuted,
-                    modifier = Modifier.size(18.dp),
                 )
+                AudioDeviceArrow(isInput = true)
             }
-            IconButton(onClick = { isDeafened = !isDeafened }, modifier = Modifier.size(30.dp)) {
-                Icon(
-                    if (isDeafened) Icons.Outlined.HeadsetOff else Icons.Outlined.Headset, "Kulaklık",
+            Row(
+                modifier = Modifier.clip(RoundedCornerShape(8.dp))
+                    .background(if (isDeafened) AppColors.Danger.copy(alpha = 0.15f) else Color.Transparent),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                PanelIconButton(
+                    icon = if (isDeafened) Icons.Outlined.HeadsetOff else Icons.Outlined.Headset,
+                    contentDescription = "Kulaklık",
+                    tooltip = if (isDeafened) "Kulaklığı Aç" else "Kulaklığı Kapat",
+                    onClick = { isDeafened = !isDeafened },
                     tint = if (isDeafened) AppColors.Danger else AppColors.TextMuted,
-                    modifier = Modifier.size(18.dp),
                 )
+                AudioDeviceArrow(isInput = false)
             }
         }
         }   // end sidebar Column
@@ -2328,12 +2521,15 @@ fun ServerDetailScreen(
             UserContextMenu(
                 user          = sidebarCtxUser,
                 isOwner       = isOwner,
-                volume        = peerVolumes[sidebarCtxUser.uid] ?: 1f,
+                volume        = peerVolumes[sidebarCtxUser.uid] ?: AppPrefs.getPeerVolume(sidebarCtxUser.uid),
                 showVolSlider = showVolumeSlider,
                 onToggleVol   = { showVolumeSlider = !showVolumeSlider },
                 onVolumeChange = { vol ->
                     peerVolumes[sidebarCtxUser.uid] = vol
                     VoiceEngine.setPeerVolume(sidebarCtxUser.uid, vol)
+                },
+                onVolumeChangeFinished = {
+                    AppPrefs.setPeerVolume(sidebarCtxUser.uid, peerVolumes[sidebarCtxUser.uid] ?: 1f)
                 },
                 onDismiss   = { contextMenuUser = null },
                 onMessage   = { contextMenuUser = null; onOpenDm?.invoke(sidebarCtxUser.uid, sidebarCtxUser.username) },
@@ -2351,6 +2547,9 @@ fun ServerDetailScreen(
                         }
                     }
                 },
+                onRequestStream = presenceUsers.firstOrNull { it.uid == sidebarCtxUser.uid }?.game?.takeIf { it.isNotBlank() }?.let { g ->
+                    { contextMenuUser = null; requestStream(sidebarCtxUser, g) }
+                },
                 onKick = if (isOwner && sidebarCtxUser.uid != creatorUid) {{ contextMenuUser = null; memberToKick = sidebarCtxUser }} else null,
                 onWatchStream = if (sidebarCtxUser.uid in liveUids) {{
                     contextMenuUser = null
@@ -2361,6 +2560,34 @@ fun ServerDetailScreen(
             )
         }
         }   // end sidebar Box
+
+        // ── Sidebar resize handle ─────────────────────────────────────────────
+        run {
+            var handleActive by remember { mutableStateOf(false) }
+            Box(
+                Modifier
+                    .width(6.dp)
+                    .fillMaxHeight()
+                    .background(AppColors.BgSidebar)
+                    .pointerHoverIcon(androidx.compose.ui.input.pointer.PointerIcon(java.awt.Cursor(java.awt.Cursor.E_RESIZE_CURSOR)))
+                    .pointerInput(Unit) {
+                        detectHorizontalDragGestures(
+                            onDragStart  = { handleActive = true },
+                            onDragEnd    = { handleActive = false; AppPrefs.sidebarWidthDp = sidebarWidth },
+                            onDragCancel = { handleActive = false; AppPrefs.sidebarWidthDp = sidebarWidth },
+                        ) { change, dragAmount ->
+                            change.consume()
+                            sidebarWidth = (sidebarWidth + dragAmount / sidebarDensity).coerceIn(220f, 420f)
+                        }
+                    },
+                contentAlignment = Alignment.CenterEnd,
+            ) {
+                Box(
+                    Modifier.width(if (handleActive) 2.dp else 1.dp).fillMaxHeight()
+                        .background(if (handleActive) AppColors.Accent else AppColors.Outline)
+                )
+            }
+        }
 
         // ── Main content area ─────────────────────────────────────────────────
         if (showTextChannel) {
@@ -2387,13 +2614,28 @@ fun ServerDetailScreen(
                         color = AppColors.TextPrimary,
                     )
                 }
+                Box(
+                    Modifier.weight(1f).fillMaxWidth()
+                        .fileDropTarget(
+                            enabled = true,
+                            onHover = { dropHover = it },
+                            onFiles = { sendDroppedFiles(it) },
+                        )
+                ) {
                 ChatPanel(
                     serverId        = serverId,
                     messages        = messages,
                     currentUser     = currentUser,
                     listState       = listState,
                     messageText     = messageText,
-                    onTextChange    = { messageText = it },
+                    onTextChange    = {
+                        messageText = it
+                        lastActivity = System.currentTimeMillis()
+                        if (typingThrottle.shouldSend(it)) scope.launch {
+                            FirestoreClient.setServerTyping(serverId, currentUser.uid, displayNickname, currentUser.idToken)
+                        }
+                    },
+                    typingNames     = typingNames,
                     onSend          = { sendMessage() },
                     onSendImage     = { sendImage() },
                     sendingImage    = sendingImage,
@@ -2401,8 +2643,22 @@ fun ServerDetailScreen(
                     onReply         = { replyingTo = it },
                     onReplyClear    = { replyingTo = null },
                     onReact         = { m, e -> reactTo(m, e) },
-                    modifier        = Modifier.weight(1f).fillMaxWidth(),
+                    onVote          = { m, i -> voteTo(m, i) },
+                    onCreatePoll    = { showPollDialog = true },
+                    modifier        = Modifier.fillMaxSize(),
                 )
+                if (dropHover) {
+                    Box(
+                        Modifier.fillMaxSize()
+                            .background(AppColors.Accent.copy(alpha = 0.15f))
+                            .border(2.dp, AppColors.Accent, RoundedCornerShape(8.dp)),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text("Göndermek için dosyayı buraya bırak", color = AppColors.TextPrimary,
+                            fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                    }
+                }
+                }
             }
         } else {
             // ── Ses kanalı görünümü — sadece kullanıcı grid, mesaj yok ────────
@@ -2601,12 +2857,15 @@ fun ServerDetailScreen(
                                     UserContextMenu(
                                         user          = u,
                                         isOwner       = isOwner,
-                                        volume        = peerVolumes[u.uid] ?: 1f,
+                                        volume        = peerVolumes[u.uid] ?: AppPrefs.getPeerVolume(u.uid),
                                         showVolSlider = showVolumeSlider,
                                         onToggleVol   = { showVolumeSlider = !showVolumeSlider },
                                         onVolumeChange = { vol ->
                                             peerVolumes[u.uid] = vol
                                             VoiceEngine.setPeerVolume(u.uid, vol)
+                                        },
+                                        onVolumeChangeFinished = {
+                                            AppPrefs.setPeerVolume(u.uid, peerVolumes[u.uid] ?: 1f)
                                         },
                                         onDismiss     = { contextMenuUser = null },
                                         onMessage     = { contextMenuUser = null; onOpenDm?.invoke(u.uid, u.username) },
@@ -2623,6 +2882,9 @@ fun ServerDetailScreen(
                                                     )
                                                 }
                                             }
+                                        },
+                                        onRequestStream = presenceUsers.firstOrNull { it.uid == u.uid }?.game?.takeIf { it.isNotBlank() }?.let { g ->
+                                            { contextMenuUser = null; requestStream(u, g) }
                                         },
                                         onKick = if (isOwner && u.uid != creatorUid) {{ contextMenuUser = null; memberToKick = u }} else null,
                                         onWatchStream = if (u.uid in liveUids) {{
@@ -2661,6 +2923,7 @@ fun ServerDetailScreen(
                 }
             },
             onKick      = { u -> memberToKick = u },
+            onRequestStream = { u -> requestStream(u, u.game) },
         )
     }   // end Row
 
@@ -2704,8 +2967,12 @@ private fun ChatPanel(
     onReply: (ChatMessage) -> Unit = {},
     onReplyClear: () -> Unit = {},
     onReact: (ChatMessage, String) -> Unit = { _, _ -> },
+    onVote: (ChatMessage, Int) -> Unit = { _, _ -> },
+    onCreatePoll: () -> Unit = {},
+    typingNames: List<String> = emptyList(),
     modifier: Modifier = Modifier,
 ) {
+    var showAttach by remember { mutableStateOf(false) }
     Column(modifier = modifier) {
         // Message list
         LazyColumn(
@@ -2749,10 +3016,11 @@ private fun ChatPanel(
                     repliedMsg = if (msg.replyToId.isNotBlank()) messages.firstOrNull { it.id == msg.replyToId } else null,
                     myUid      = currentUser.uid,
                     onReact    = onReact,
+                    onVote     = onVote,
                 )
             }
         }
-  
+
 
         // ── Reply önizleme barı ───────────────────────────────────────────────
         if (replyingTo != null) {
@@ -2800,6 +3068,8 @@ private fun ChatPanel(
             }
         }
 
+        TypingLine(typingNames, AppColors.TextMuted)
+
         // ── Modern pill input ──────────────────────────────────────────────────────────────
         Row(
             modifier = Modifier
@@ -2818,16 +3088,25 @@ private fun ChatPanel(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 // Resim ekleme butonu (input içinde solda)
-                IconButton(
-                    onClick  = onSendImage,
-                    enabled  = !sendingImage,
-                    modifier = Modifier.size(36.dp),
-                ) {
-                    if (sendingImage) {
-                        CircularProgressIndicator(Modifier.size(14.dp), color = AppColors.Accent, strokeWidth = 2.dp)
-                    } else {
-                        Icon(Icons.Outlined.Image, "Resim", tint = AppColors.TextMuted, modifier = Modifier.size(20.dp))
+                Box {
+                    IconButton(
+                        onClick  = { showAttach = true },
+                        enabled  = !sendingImage,
+                        modifier = Modifier.size(36.dp),
+                    ) {
+                        if (sendingImage) {
+                            CircularProgressIndicator(Modifier.size(14.dp), color = AppColors.Accent, strokeWidth = 2.dp)
+                        } else {
+                            Box(
+                                Modifier.size(24.dp).clip(androidx.compose.foundation.shape.CircleShape)
+                                    .background(AppColors.BgElevated),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(Icons.Default.Add, "Ekle", tint = AppColors.TextMuted, modifier = Modifier.size(16.dp))
+                            }
+                        }
                     }
+                    AttachMenu(showAttach, { showAttach = false }, onUpload = onSendImage, onPoll = onCreatePoll)
                 }
 
                 BasicTextField(
@@ -2900,8 +3179,10 @@ private fun MemberPanel(
     onMessage: (ActiveUser) -> Unit,
     onAddFriend: (ActiveUser) -> Unit,
     onKick: (ActiveUser) -> Unit,
+    onRequestStream: (ActiveUser) -> Unit = {},
 ) {
     val onlineIds = remember(online) { online.map { it.uid }.toSet() }
+    val gameByUid = remember(online) { online.associate { it.uid to it.game } }
     // Kayıtlı üyeler + (henüz kayda geçmemiş) çevrimiçi kullanıcılar
     val all = remember(members, online) {
         (members + online.filter { o -> members.none { it.uid == o.uid } }).distinctBy { it.uid }
@@ -2917,7 +3198,7 @@ private fun MemberPanel(
         LazyColumn(verticalArrangement = Arrangement.spacedBy(2.dp)) {
             item(key = "hdr_on") { MemberHeader("ÇEVRİMİÇİ — ${onlineList.size}") }
             items(onlineList, key = { "on_" + it.uid }) { u ->
-                MemberRow(u, true, u.uid == currentUid, u.uid == creatorUid, isOwner, onMessage, onAddFriend, onKick)
+                MemberRow(u.copy(game = gameByUid[u.uid] ?: ""), true, u.uid == currentUid, u.uid == creatorUid, isOwner, onMessage, onAddFriend, onKick, onRequestStream)
             }
             if (offlineList.isNotEmpty()) {
                 item(key = "hdr_off") {
@@ -2951,6 +3232,7 @@ private fun MemberRow(
     onMessage: (ActiveUser) -> Unit,
     onAddFriend: (ActiveUser) -> Unit,
     onKick: (ActiveUser) -> Unit,
+    onRequestStream: (ActiveUser) -> Unit = {},
 ) {
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
@@ -3000,6 +3282,7 @@ private fun MemberRow(
                 maxLines = 1, overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f, fill = false),
             )
+            if (isOnline) GameBadge(u.game)
             if (isCreator) Text("👑", fontSize = 12.sp)
         }
         DropdownMenu(
@@ -3016,6 +3299,12 @@ private fun MemberRow(
                 text    = { Text("➕  Arkadaş Ekle", color = AppColors.TextSecondary, fontSize = 13.sp) },
                 onClick = { menuOpen = false; onAddFriend(u) },
             )
+            if (isOnline && u.game.isNotBlank()) {
+                DropdownMenuItem(
+                    text    = { Text("📺  Yayın İste", color = AppColors.TextSecondary, fontSize = 13.sp) },
+                    onClick = { menuOpen = false; onRequestStream(u) },
+                )
+            }
             if (viewerIsOwner && !isCreator) {
                 HorizontalDivider(color = AppColors.BgSidebar)
                 DropdownMenuItem(
@@ -3038,4 +3327,73 @@ private fun pollMs(focusedMs: Long, unfocusedMs: Long): Long =
 private object VoiceStateCache {
     val channels = java.util.concurrent.ConcurrentHashMap<String, List<VoiceChannel>>()
     val users    = java.util.concurrent.ConcurrentHashMap<String, Map<String, List<ActiveUser>>>()
+}
+
+/** Mikrofon/kulaklık düğmesinin yanındaki minik ok + cihaz seçme menüsü. */
+@Composable
+private fun AudioDeviceArrow(isInput: Boolean) {
+    val scope = rememberCoroutineScope()
+    var expanded by remember { mutableStateOf(false) }
+    var devices by remember { mutableStateOf(emptyList<String>()) }
+    var selected by remember { mutableStateOf("") }
+    Box {
+        val arrowSrc = remember { MutableInteractionSource() }
+        val arrowHover by arrowSrc.collectIsHoveredAsState()
+        PanelTooltip(if (isInput) "Giriş Aygıtı Seç" else "Çıkış Aygıtı Seç") {
+            Box(
+                modifier = Modifier
+                    .size(width = 18.dp, height = 32.dp)
+                    .background(if (arrowHover) Color(0x1AFFFFFF) else Color.Transparent)
+                    .hoverable(arrowSrc)
+                    .pointerHoverIcon(PointerIcon.Hand)
+                    .clickable(interactionSource = arrowSrc, indication = null) {
+                        scope.launch {
+                            selected = if (isInput) AppPrefs.micDevice else AppPrefs.speakerDevice
+                            devices = withContext(Dispatchers.IO) { if (isInput) AudioDevices.inputs() else AudioDevices.outputs() }
+                            expanded = true
+                        }
+                    },
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    androidx.compose.material.icons.Icons.Filled.ArrowDropDown,
+                    if (isInput) "Giriş aygıtı seç" else "Çıkış aygıtı seç",
+                    tint = AppColors.TextMuted,
+                    modifier = Modifier.size(16.dp),
+                )
+            }
+        }
+        DropdownMenu(
+            expanded = expanded,
+            onDismissRequest = { expanded = false },
+            containerColor = Color(0xFF111214),
+        ) {
+            Text(
+                if (isInput) "Giriş Aygıtı (Mikrofon)" else "Çıkış Aygıtı (Hoparlör)",
+                fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = AppColors.TextMuted,
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+            )
+            (listOf("") + devices).forEach { name ->
+                val isSel = name == selected || (selected.isNotBlank() && name.isNotBlank() &&
+                    (name.startsWith(selected) || selected.startsWith(name)))
+                DropdownMenuItem(
+                    text = {
+                        Text(
+                            if (name.isEmpty()) "Varsayılan (Sistem)" else name,
+                            color = if (isSel) AppColors.Accent else AppColors.TextPrimary,
+                            fontWeight = if (isSel) FontWeight.SemiBold else FontWeight.Normal,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        )
+                    },
+                    onClick = {
+                        expanded = false
+                        selected = name
+                        scope.launch(Dispatchers.IO) {
+                            if (isInput) VoiceEngine.switchInput(name) else VoiceEngine.switchOutput(name)
+                        }
+                    },
+                )
+            }
+        }
+    }
 }

@@ -34,6 +34,9 @@ object ImageCache {
     /** Bellekte varsa anında döner (composition sırasında güvenle çağrılabilir). */
     fun peek(url: String): ImageBitmap? = synchronized(mem) { mem[key(url)] }
 
+    /** Dışarıda çözülmüş bir görseli belleğe koyar (ör. bağlantı önizleme küçük resmi). */
+    fun put(url: String, bmp: ImageBitmap) { synchronized(mem) { mem[key(url)] = bmp } }
+
     /** Bellek → disk → ağ sırasıyla yükler. Başarısızsa null. */
     suspend fun load(url: String): ImageBitmap? {
         peek(url)?.let { return it }

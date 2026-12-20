@@ -112,9 +112,7 @@ fun ProfileSettingsDialog(
                 if (viaEngine) {
                     com.furcord.voice.VoiceEngine.micTap = { b, n -> if (frames.size < 100) frames.offer(b.copyOf(n)) }
                 } else {
-                    line = javax.sound.sampled.AudioSystem.getLine(
-                        javax.sound.sampled.DataLine.Info(javax.sound.sampled.TargetDataLine::class.java, MIC_TEST_FORMAT)
-                    ) as javax.sound.sampled.TargetDataLine
+                    line = com.furcord.voice.AudioDevices.inputLine(com.furcord.auth.AppPrefs.micDevice, MIC_TEST_FORMAT)
                     line.open(MIC_TEST_FORMAT)
                     line.start()
                 }
@@ -174,9 +172,7 @@ fun ProfileSettingsDialog(
         micJob = scope.launch(Dispatchers.IO) {
             var line: javax.sound.sampled.SourceDataLine? = null
             try {
-                line = javax.sound.sampled.AudioSystem.getLine(
-                    javax.sound.sampled.DataLine.Info(javax.sound.sampled.SourceDataLine::class.java, MIC_TEST_FORMAT)
-                ) as javax.sound.sampled.SourceDataLine
+                line = com.furcord.voice.AudioDevices.outputLine(com.furcord.auth.AppPrefs.speakerDevice, MIC_TEST_FORMAT)
                 line.open(MIC_TEST_FORMAT)
                 line.start()
                 var off = 0
@@ -411,6 +407,127 @@ fun ProfileSettingsDialog(
                         Text("Normal", fontSize = 10.sp, color = Color(0xFF6D6F78))
                         Text("2x", fontSize = 10.sp, color = Color(0xFF6D6F78))
                         Text("4x", fontSize = 10.sp, color = Color(0xFF6D6F78))
+                    }
+                }
+
+                // ── Oyun etkinliği gizliliği ───────────────────────────────────────────
+                var showGame by remember { mutableStateOf(AppPrefs.showGameActivity) }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(
+                        checked = showGame,
+                        onCheckedChange = { showGame = it; AppPrefs.showGameActivity = it },
+                        colors = CheckboxDefaults.colors(checkedColor = AppColors.Accent),
+                    )
+                    Text("Oynadığım oyunu göster", fontSize = 13.sp, color = AppColors.TextSecondary)
+                }
+
+                // ── Bağlantı önizlemeleri ──────────────────────────────────────────────
+                var linkPrev by remember { mutableStateOf(AppPrefs.linkPreviewsEnabled) }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(
+                        checked = linkPrev,
+                        onCheckedChange = { linkPrev = it; AppPrefs.linkPreviewsEnabled = it },
+                        colors = CheckboxDefaults.colors(checkedColor = AppColors.Accent),
+                    )
+                    Text("Bağlantı önizlemelerini göster", fontSize = 13.sp, color = AppColors.TextSecondary)
+                }
+
+                // ── Özel giriş sesi ────────────────────────────────────────────────────
+                var joinSoundId by remember { mutableStateOf(AppPrefs.getJoinSoundId(currentUser.uid)) }
+                var joinStatus  by remember { mutableStateOf("") }
+                var joinBusy    by remember { mutableStateOf(false) }
+                var joinJob     by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+                var muteOthers  by remember { mutableStateOf(AppPrefs.muteCustomJoinSounds) }
+                DisposableEffect(Unit) { onDispose { joinJob?.cancel() } }
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text          = "GİRİŞ SESİ",
+                        fontSize      = 11.sp,
+                        fontWeight    = FontWeight.Bold,
+                        color         = AppColors.TextMuted,
+                        letterSpacing = 0.8.sp,
+                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        OutlinedButton(
+                            enabled = !joinBusy,
+                            onClick = {
+                                joinJob = scope.launch(Dispatchers.IO) {
+                                    val dlg = java.awt.FileDialog(null as java.awt.Frame?, "Giriş sesi seç", java.awt.FileDialog.LOAD)
+                                    dlg.setFilenameFilter { _, n ->
+                                        n.lowercase().substringAfterLast('.') in setOf("wav", "mp3", "ogg", "m4a", "flac", "aac", "opus", "aiff", "au")
+                                    }
+                                    dlg.isVisible = true
+                                    val name = dlg.file ?: return@launch
+                                    val src = java.io.File(dlg.directory, name)
+                                    joinBusy = true
+                                    try {
+                                        joinStatus = "Hazırlanıyor…"
+                                        val clip = com.furcord.voice.JoinSounds.prepareClip(src) { joinStatus = it }.getOrThrow()
+                                        joinStatus = "Yükleniyor…"
+                                        joinSoundId = com.furcord.voice.JoinSounds.upload(currentUser.uid, currentUser.idToken, clip)
+                                        joinStatus = "Özel giriş sesi: %.1f sn".format(clip.seconds) +
+                                            if (clip.truncated) " (ilk 3 sn kullanıldı)" else ""
+                                    } catch (e: kotlinx.coroutines.CancellationException) {
+                                        throw e
+                                    } catch (e: Exception) {
+                                        joinStatus = "Hata: ${e.message}"
+                                    } finally { joinBusy = false }
+                                }
+                            },
+                            shape  = RoundedCornerShape(8.dp),
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = Color(0xFFB5BAC1)),
+                        ) { Text("Ses seç…", fontSize = 13.sp) }
+                        if (joinSoundId.isNotEmpty()) {
+                            OutlinedButton(
+                                enabled = !joinBusy,
+                                onClick = {
+                                    scope.launch(Dispatchers.IO) {
+                                        com.furcord.voice.JoinSounds.fetchCached(joinSoundId, currentUser.idToken)
+                                            ?.let(com.furcord.voice.JoinSounds::play)
+                                    }
+                                },
+                                shape  = RoundedCornerShape(8.dp),
+                                colors = ButtonDefaults.outlinedButtonColors(contentColor = Color(0xFFB5BAC1)),
+                            ) { Text("Dinle", fontSize = 13.sp) }
+                            OutlinedButton(
+                                enabled = !joinBusy,
+                                onClick = {
+                                    joinJob = scope.launch(Dispatchers.IO) {
+                                        joinBusy = true
+                                        try {
+                                            com.furcord.voice.JoinSounds.remove(currentUser.uid, currentUser.idToken)
+                                            joinSoundId = ""
+                                            joinStatus = "Özel giriş sesi kaldırıldı"
+                                        } catch (e: kotlinx.coroutines.CancellationException) {
+                                            throw e
+                                        } catch (e: Exception) {
+                                            joinStatus = "Hata: ${e.message}"
+                                        } finally { joinBusy = false }
+                                    }
+                                },
+                                shape  = RoundedCornerShape(8.dp),
+                                colors = ButtonDefaults.outlinedButtonColors(contentColor = Color(0xFFF23F43)),
+                            ) { Text("Kaldır", fontSize = 13.sp) }
+                        }
+                    }
+                    Text(
+                        text = joinStatus.ifEmpty {
+                            if (joinSoundId.isNotEmpty()) "Özel giriş sesi ayarlı" else "Özel giriş sesi yok (en çok 3 sn; wav/mp3/ogg/m4a/flac)"
+                        } + "  •  Kaydet'e basmadan da uygulanır.",
+                        fontSize = 11.sp,
+                        color = AppColors.TextMuted,
+                    )
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Checkbox(
+                            checked = muteOthers,
+                            onCheckedChange = { muteOthers = it; AppPrefs.muteCustomJoinSounds = it },
+                            colors = CheckboxDefaults.colors(checkedColor = AppColors.Accent),
+                        )
+                        Text("Başkalarının özel giriş seslerini kapat", fontSize = 13.sp, color = AppColors.TextSecondary)
                     }
                 }
 

@@ -71,6 +71,12 @@ data class FsQueryItem(
     @SerialName("document") val document: FsDocument? = null,
 )
 
+/** One item from a POST :batchGet response: {"found": {...}} or {"missing": "..."}. */
+@Serializable
+data class FsBatchItem(
+    @SerialName("found") val found: FsDocument? = null,
+)
+
 // ── Convenience extensions on Map<String, FsValue> ──────────────────────────
 
 /** Returns the stringValue or empty string if missing/null. */

@@ -83,6 +83,9 @@ object DmRepository {
         // Gelen kutusu yoklaması NotificationPoller'da (çan ile TEK ortak yoklama)
         inboxJob?.cancel(); inboxJob = null
         NotificationPoller.dmHandler = { notifs -> runCatching { handleDmNotifs(notifs) } }
+        NotificationPoller.streamRequestHandler = { r ->
+            com.furcord.ui.Notifier.notifyStreamRequest(r.fromName, r.gameName)
+        }
         NotificationPoller.start(uid, idToken)
     }
 

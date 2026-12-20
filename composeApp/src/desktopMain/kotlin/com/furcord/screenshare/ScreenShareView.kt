@@ -206,6 +206,8 @@ fun StreamViewer(
                         }
                     }
 
+                    if (!isSelfView) DirectorCutButton()
+
                     // PiP toggle button (küçült / genişlet)
                     if (onTogglePiP != null) {
                         IconButton(

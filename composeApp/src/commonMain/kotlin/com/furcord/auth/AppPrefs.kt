@@ -11,6 +11,46 @@ object AppPrefs {
     private val file: File
         get() = File(System.getProperty("user.home"), ".furcord_prefs")
 
+    private val lock = Any()
+
+    /** Kişiye özel ses seviyesi (0..2, 1 = normal). Anahtar: peerVol_<uid>. */
+    fun getPeerVolume(uid: String): Float =
+        (get("peerVol_$uid").toFloatOrNull() ?: 1f).coerceIn(0f, 2f)
+
+    fun setPeerVolume(uid: String, v: Float) {
+        val key = "peerVol_$uid"
+        val vol = v.coerceIn(0f, 2f)
+        synchronized(lock) {
+            val map = readAll()
+            if (kotlin.math.abs(vol - 1f) < 0.02f) map.remove(key) else map[key] = vol.toString()
+            writeAll(map)
+        }
+    }
+
+    /** Kullanıcının kendi özel giriş sesi kimliği (boş = yok). Anahtar: joinSoundId_<uid>. */
+    fun getJoinSoundId(uid: String): String = get("joinSoundId_$uid")
+
+    fun setJoinSoundId(uid: String, id: String) {
+        val key = "joinSoundId_$uid"
+        synchronized(lock) {
+            val map = readAll()
+            if (id.isEmpty()) map.remove(key) else map[key] = id
+            writeAll(map)
+        }
+    }
+
+    /** Belirli bir kişinin özel giriş sesini kapat. Anahtar: muteJoin_<uid>. */
+    fun isJoinSoundMuted(uid: String): Boolean = get("muteJoin_$uid") == "1"
+
+    fun setJoinSoundMuted(uid: String, muted: Boolean) {
+        val key = "muteJoin_$uid"
+        synchronized(lock) {
+            val map = readAll()
+            if (muted) map[key] = "1" else map.remove(key)
+            writeAll(map)
+        }
+    }
+
     private fun readAll(): MutableMap<String, String> {
         val map = mutableMapOf<String, String>()
         runCatching {
@@ -28,12 +68,14 @@ object AppPrefs {
         }
     }
 
-    fun get(key: String, default: String = ""): String = readAll()[key] ?: default
+    fun get(key: String, default: String = ""): String = synchronized(lock) { readAll()[key] } ?: default
 
     fun set(key: String, value: String) {
-        val map = readAll()
-        map[key] = value
-        writeAll(map)
+        synchronized(lock) {
+            val map = readAll()
+            map[key] = value
+            writeAll(map)
+        }
     }
 
     // ── Typed helpers ─────────────────────────────────────────────────────────
@@ -46,4 +88,31 @@ object AppPrefs {
     var micGain: Float
         get()      = getFloat("micGain", 1f).coerceIn(0f, 4f)
         set(value) { setFloat("micGain", value.coerceIn(0f, 4f)) }
+
+    /** Oynanan oyunun başkalarına gösterilmesi (gizlilik). */
+    var showGameActivity: Boolean
+        get()      = get("showGameActivity", "true") != "false"
+        set(value) = set("showGameActivity", value.toString())
+
+    /** Başkalarının özel giriş seslerini kapat. */
+    var muteCustomJoinSounds: Boolean
+        get()      = get("muteCustomJoinSounds", "false") == "true"
+        set(value) = set("muteCustomJoinSounds", value.toString())
+
+    /** Sohbetteki bağlantı önizlemelerini göster (kapalıysa hiçbir siteye istek atılmaz). */
+    var linkPreviewsEnabled: Boolean
+        get()      = get("linkPreviewsEnabled", "true") != "false"
+        set(value) = set("linkPreviewsEnabled", value.toString())
+
+    /** Seçili giriş/çıkış ses aygıtı adı (boş = sistem varsayılanı). */
+    var micDevice: String
+        get()      = get("micDevice", "")
+        set(value) = set("micDevice", value)
+    var sidebarWidthDp: Float
+        get()      = getFloat("sidebarWidthDp", 240f).coerceIn(220f, 420f)
+        set(value) = setFloat("sidebarWidthDp", value.coerceIn(220f, 420f))
+
+    var speakerDevice: String
+        get()      = get("speakerDevice", "")
+        set(value) = set("speakerDevice", value)
 }

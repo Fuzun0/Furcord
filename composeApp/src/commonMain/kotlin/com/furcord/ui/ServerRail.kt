@@ -38,6 +38,7 @@ fun ServerRail(
     voiceServerId: String? = null,            // ses kanalına bağlı olunan sunucu
 ) {
     val unread by DmRepository.unreadCount.collectAsState()
+    val unreadSrv by com.furcord.auth.ServerUnreadRepository.unreadServers.collectAsState()
 
     // Ikonu henüz bilinmeyen sunucuların görselini çek (ortak haritaya yazılır → şerit, lobi, sunucu ekranı güncellenir)
     LaunchedEffect(servers, idToken) {
@@ -99,6 +100,11 @@ fun ServerRail(
                             fontSize = 17.sp,
                             fontWeight = FontWeight.SemiBold,
                         )
+                    }
+                    if (id != activeServerId && unreadSrv.any { it.serverId == id }) {
+                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopEnd) {
+                            Box(Modifier.padding(2.dp).size(10.dp).clip(androidx.compose.foundation.shape.CircleShape).background(AppColors.Danger))
+                        }
                     }
                 }
             }

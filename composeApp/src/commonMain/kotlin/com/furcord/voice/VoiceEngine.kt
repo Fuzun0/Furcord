@@ -103,8 +103,8 @@ object VoiceEngine {
     var localPort: Int = 0;         private set
 
     private var socket:        DatagramSocket? = null
-    private var micLine:       TargetDataLine? = null
-    private var speakerLine:   SourceDataLine? = null
+    @Volatile private var micLine:       TargetDataLine? = null
+    @Volatile private var speakerLine:   SourceDataLine? = null
     private var engineScope:   CoroutineScope? = null
     private var relayClient:   RelayClient?    = null
     private var shutdownLatch: CountDownLatch? = null
@@ -210,12 +210,12 @@ object VoiceEngine {
 
             val micInfo = DataLine.Info(TargetDataLine::class.java, FORMAT)
             if (!AudioSystem.isLineSupported(micInfo)) { stop(); return@withContext false }
-            micLine = (AudioSystem.getLine(micInfo) as TargetDataLine).apply { open(FORMAT, FRAME_BYTES * 4); start() }
+            micLine = openMic(AppPrefs.micDevice)
 
             val spkInfo = DataLine.Info(SourceDataLine::class.java, FORMAT)
             if (!AudioSystem.isLineSupported(spkInfo)) { stop(); return@withContext false }
             // Hat tamponu küçük tutulur → gecikme düşük; mixer hattın doluluğuna göre üretir.
-            speakerLine = (AudioSystem.getLine(spkInfo) as SourceDataLine).apply { open(FORMAT, FRAME_BYTES * 8); start() }
+            speakerLine = openSpeaker(AppPrefs.speakerDevice)
 
             isActive    = true
             val latch   = CountDownLatch(3)
@@ -226,6 +226,41 @@ object VoiceEngine {
             engineScope!!.launch { try { mixerLoop()              } finally { latch.countDown() } }
             true
         } catch (_: Exception) { stop(); false }
+    }
+
+    /** Seçili aygıttan aç; başarısızsa sistem varsayılanına düş. */
+    private fun openMic(name: String): TargetDataLine {
+        if (name.isNotBlank()) runCatching {
+            return AudioDevices.inputLine(name, FORMAT).apply { open(FORMAT, FRAME_BYTES * 4); start() }
+        }
+        return (AudioSystem.getLine(DataLine.Info(TargetDataLine::class.java, FORMAT)) as TargetDataLine)
+            .apply { open(FORMAT, FRAME_BYTES * 4); start() }
+    }
+
+    private fun openSpeaker(name: String): SourceDataLine {
+        if (name.isNotBlank()) runCatching {
+            return AudioDevices.outputLine(name, FORMAT).apply { open(FORMAT, FRAME_BYTES * 8); start() }
+        }
+        return (AudioSystem.getLine(DataLine.Info(SourceDataLine::class.java, FORMAT)) as SourceDataLine)
+            .apply { open(FORMAT, FRAME_BYTES * 8); start() }
+    }
+
+    /** Mikrofon aygıtını kaydet; ses oturumu açıksa anında değiştir. */
+    fun switchInput(name: String) {
+        AppPrefs.micDevice = name
+        if (!isActive) return
+        val nl = runCatching { openMic(name) }.getOrNull() ?: return
+        val old = micLine; micLine = nl
+        runCatching { old?.stop(); old?.flush(); old?.close() }
+    }
+
+    /** Hoparlör aygıtını kaydet; ses oturumu açıksa anında değiştir. */
+    fun switchOutput(name: String) {
+        AppPrefs.speakerDevice = name
+        if (!isActive) return
+        val nl = runCatching { openSpeaker(name) }.getOrNull() ?: return
+        val old = speakerLine; speakerLine = nl
+        runCatching { old?.stop(); old?.flush(); old?.close() }
     }
 
     fun stop() {
@@ -367,6 +402,14 @@ object VoiceEngine {
             peerBuffers.getOrPut(it.uid.hashCode()) { PeerBuffer() }
             runCatching { peerAddrs[it.uid] = InetSocketAddress(InetAddress.getByName(it.ip), it.port) }
         }
+        // Kaydedilmiş kişiye özel ses seviyelerini uygula
+        newPeers.forEach {
+            val h = it.uid.hashCode()
+            if (!peerVolumes.containsKey(h)) {
+                val saved = runCatching { com.furcord.auth.AppPrefs.getPeerVolume(it.uid) }.getOrDefault(1f)
+                peerVolumes[h] = saved   // 1f de yazilir: bir daha disk okunmasin
+            }
+        }
         for (peer in added) {
             val addr = peerAddrs[peer.uid] ?: continue
             runCatching { socket?.send(DatagramPacket(ByteArray(1), 1, addr)) }   // hole punching
@@ -383,8 +426,14 @@ object VoiceEngine {
         selfHashForVad = selfUidHash
         noiseFloor = 100.0; aboveCount = 0; hangover = 0; vadOpen = false; preRoll.clear()
         while (isActive) {
-            val read = try { micLine?.read(pcmBuf, 0, FRAME_BYTES) ?: break } catch (_: Exception) { break }
-            if (read < FRAME_BYTES) continue
+            val ml = micLine
+            if (ml == null) { if (!isActive) break; try { Thread.sleep(10) } catch (_: InterruptedException) { break }; continue }
+            val read = try { ml.read(pcmBuf, 0, FRAME_BYTES) } catch (_: Exception) {
+                if (!isActive) break
+                try { Thread.sleep(10) } catch (_: InterruptedException) { break }
+                continue   // aygıt değişimi sırasında eski hat kapandı → yeni hattı oku
+            }
+            if (read < FRAME_BYTES) { if (read <= 0) { try { Thread.sleep(5) } catch (_: InterruptedException) { break } }; continue }
             micTap?.let { runCatching { it(pcmBuf, FRAME_BYTES) } }   // mikrofon testi (hat zaten açık)
             if (isMuted) { vadOpen = false; aboveCount = 0; hangover = 0; preRoll.clear(); continue }
 
@@ -560,8 +609,13 @@ object VoiceEngine {
         var outputFade = 1f
         while (isActive) {
             // Hoparlör saatine kilitli üretim: hat boşalmaya yaklaşınca bir kare üret.
-            val sl = speakerLine ?: break
-            val queued = try { sl.bufferSize - sl.available() } catch (_: Exception) { break }
+            val sl = speakerLine
+            if (sl == null) { if (!isActive) break; try { Thread.sleep(10) } catch (_: InterruptedException) { break }; continue }
+            val queued = try { sl.bufferSize - sl.available() } catch (_: Exception) {
+                if (!isActive) break
+                try { Thread.sleep(10) } catch (_: InterruptedException) { break }
+                continue
+            }
             if (queued >= FRAME_BYTES * SPEAKER_QUEUE_FRAMES) {
                 try { Thread.sleep(3) } catch (_: InterruptedException) { break }
                 continue

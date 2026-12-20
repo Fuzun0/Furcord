@@ -404,8 +404,11 @@ object ScreenEngine {
         }
     }
 
+    fun saveDirectorCut() = DirectorCut.saveClip()
+
     fun stopReceiver() {
         isReceiving = false
+        DirectorCut.clear()
         StreamAudio.stopPlayback()
         watchJob?.cancel(); watchJob = null
         _receiverFrame.value = null
@@ -414,6 +417,7 @@ object ScreenEngine {
 
     /** Ses kanalından tamamen ayrılırken çağrılır — tüm alım durumunu sıfırlar. */
     fun stopReceiverFull() {
+        DirectorCut.clear()
         isReceiving = false
         StreamAudio.stopPlayback()
         watchJob?.cancel(); watchJob = null
@@ -434,6 +438,7 @@ object ScreenEngine {
             // Yayıncı değişti: eski parçaları ve sıra bilgisini at
             fragments.clear(); synchronized(pendingSeqs) { pendingSeqs.clear() }
             lastCompletedSeq = -1
+            DirectorCut.clear()
             _broadcastingUidHash.value = senderUidHash
         }
         if (!isReceiving) return
@@ -476,6 +481,7 @@ object ScreenEngine {
             val it = pendingSeqs.iterator()
             while (it.hasNext()) { val s = it.next(); if (s < seq) { fragments.remove(s); it.remove() } }
         }
+        DirectorCut.addVideo(jpeg)
         decodeChannel.trySend(jpeg)   // non-blocking: receive thread'ini bloklamaz
     }
 }

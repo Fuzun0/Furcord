@@ -212,6 +212,7 @@ fun App() {
                         val newToken = runCatching { FirebaseAuth.refreshToken() }.getOrNull()
                         if (newToken != null) {
                             DmRepository.updateToken(newToken)
+                            com.furcord.auth.ServerUnreadRepository.updateToken(newToken)
                             authState = AppAuthState.Authenticated(currentUser.copy(idToken = newToken))
                         }
                         delay(45 * 60 * 1000L)
@@ -221,6 +222,7 @@ fun App() {
                 // DM sohbet havuzu — giriş anından itibaren arka planda yoklar
                 LaunchedEffect(currentUser.uid, "dmRepo") {
                     DmRepository.start(currentUser.uid, currentUser.idToken)
+                    com.furcord.auth.ServerUnreadRepository.start(currentUser.uid, currentUser.idToken)
                 }
 
                 // Pencere odak değişikliğini DmRepository ve polling döngülerine ilet
@@ -242,6 +244,13 @@ fun App() {
                 // Hangi sunucu ekranda — o sunucunun sohbet bildirimleri pencere odaktayken gösterilmez
                 LaunchedEffect(serverState) {
                     com.furcord.ui.Notifier.visibleServerId = (serverState as? AppServerState.InServer)?.serverId
+                    (serverState as? AppServerState.InServer)?.serverId?.let { com.furcord.auth.ServerUnreadRepository.markRead(it) }
+                }
+
+                // Oyun algılama (yalnızca masaüstünde etkin)
+                DisposableEffect(currentUser.uid, "gameActivity") {
+                    com.furcord.platform.GameActivity.start()
+                    onDispose { com.furcord.platform.GameActivity.stop() }
                 }
 
                 // Global çevrimiçi durumu — her 60 sn'de lastSeen güncelle
@@ -387,6 +396,7 @@ fun App() {
                 val doSignOut: () -> Unit = {
                     FirebaseAuth.signOut()
                     DmRepository.stop()
+                    com.furcord.auth.ServerUnreadRepository.stop()
                     voiceServer = null
                     serverState = AppServerState.None
                     authState   = AppAuthState.Unauthenticated

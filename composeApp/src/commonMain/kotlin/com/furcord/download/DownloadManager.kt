@@ -97,6 +97,19 @@ object DownloadManager {
         }
     }
 
+    /** Director Cut klibi için indirme kartı açar (sayfaya geçirmez). */
+    fun beginClip(name: String): String {
+        val key = "clip-${System.nanoTime()}"
+        attachmentDownloads = listOf(AttachmentDownload(key, name, status = "Hazırlanıyor…")) + attachmentDownloads
+        return key
+    }
+    fun updateClip(key: String, status: String) = updateDownload(key) { it.copy(status = status) }
+    fun finishClip(key: String, fileName: String?, error: String?) = updateDownload(key) {
+        if (error != null) it.copy(error = true, done = true, status = error)
+        else it.copy(progress = 1f, done = true, status = "Tamamlandı — $fileName")
+    }
+    fun newClipFile(name: String): File = uniqueFile(mediaDir, name)
+
     fun clearFinishedAttachmentDownloads() {
         attachmentDownloads = attachmentDownloads.filter { !it.done }
     }

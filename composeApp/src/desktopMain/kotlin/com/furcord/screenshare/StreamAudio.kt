@@ -108,6 +108,7 @@ internal object StreamAudio {
         // Yalnızca izlediğimiz yayıncıdan gelen sesi çal
         val b = ScreenEngine.broadcastingUidHash.value
         if (b == 0 || senderHash != b) return
+        DirectorCut.addAudio(opus, seqNo)
         val dec = decoder ?: return
         if (lastSeq != Int.MIN_VALUE && seqNo - lastSeq <= 0 && seqNo - lastSeq > -200) return   // eski/yinelenen
         lastSeq = seqNo
@@ -119,7 +120,7 @@ internal object StreamAudio {
 
     private fun playLoop() {
         val fmt = AudioFormat(RATE.toFloat(), 16, 2, true, false)
-        val line: SourceDataLine = AudioSystem.getSourceDataLine(fmt)
+        val line: SourceDataLine = com.furcord.voice.AudioDevices.outputLine(com.furcord.auth.AppPrefs.speakerDevice, fmt)
         line.open(fmt, FRAME * 4 * 10)                     // ~200 ms tampon
         line.start()
         val bytes = ByteArray(FRAME * 4)
