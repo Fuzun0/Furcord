@@ -3,8 +3,6 @@ package com.furcord.ui
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ExperimentalFoundationApi
-import androidx.compose.foundation.TooltipArea
-import androidx.compose.foundation.TooltipPlacement
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.hoverable
@@ -34,28 +32,9 @@ import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
-/** Fare üstüne gelince küçük bir ipucu balonu gösterir. */
-@OptIn(ExperimentalFoundationApi::class)
+/** Fare üstüne gelince küçük bir ipucu balonu gösterir (masaüstü). Android: yalnızca içerik. */
 @Composable
-fun PanelTooltip(text: String, content: @Composable () -> Unit) {
-    TooltipArea(
-        tooltip = {
-            Surface(color = Color(0xFF111214), shape = RoundedCornerShape(6.dp)) {
-                Text(
-                    text, fontSize = 12.sp, color = AppColors.TextPrimary,
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                )
-            }
-        },
-        delayMillis = 400,
-        tooltipPlacement = TooltipPlacement.ComponentRect(
-            anchor = Alignment.TopCenter,
-            alignment = Alignment.TopCenter,
-            offset = DpOffset(0.dp, (-6).dp),
-        ),
-        content = content,
-    )
-}
+expect fun PanelTooltip(text: String, content: @Composable () -> Unit)
 
 /**
  * Alt paneldeki tutarlı boyutlu ikon düğmesi: hover/basılı efekti, ipucu, el imleci.

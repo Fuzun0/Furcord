@@ -27,6 +27,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.unit.dp
 import com.furcord.auth.AppVersionInfo
 import com.furcord.auth.AuthUser
@@ -53,16 +54,45 @@ private sealed class AppAuthState {
     data class Authenticated(val user: AuthUser) : AppAuthState()
 }
 
-private sealed class AppServerState {
+/**
+ * Buluttaki (Firestore users/{uid}) hesap verisini yerel oturuma uygular — masaüstü ve mobil aynı hesabı
+ * aynı Furcord ID, profil, sunucu listesi ve giriş sesiyle görür. [cloud] null ise (ağ hatası) yerel veri kalır.
+ */
+private fun mergeCloudProfile(user: AuthUser, cloud: com.furcord.auth.UserProfileDoc?): AuthUser {
+    if (cloud == null) return user
+    // Furcord ID hesaba aittir: başka cihazda oluşturulduysa onu kullan (yerel rastgele ID'yi ezme)
+    val furcordId = cloud.furcordId.ifBlank { user.furcordId }
+    if (furcordId != user.furcordId) FirebaseAuth.setFurcordId(user.uid, furcordId)
+    if (cloud.joinSoundId.isNotBlank()) com.furcord.auth.AppPrefs.setJoinSoundId(user.uid, cloud.joinSoundId)
+    com.furcord.auth.RecentServers.syncWithCloud(user.uid, user.idToken, cloud.joinedServers)
+    return user.copy(
+        displayName = cloud.displayName.ifEmpty { user.displayName },
+        photoURL    = cloud.photoURL.ifEmpty { user.photoURL },
+        nickname    = cloud.nickname.ifEmpty { user.nickname },
+        furcordId   = furcordId,
+    )
+}
+
+internal sealed class AppServerState {
     object None : AppServerState()
     object Downloader : AppServerState()
     data class InServer(val serverId: String, val serverName: String) : AppServerState()
 }
 
-private data class DmTarget(val uid: String, val name: String)
+internal data class DmTarget(val uid: String, val name: String)
 
 @Composable
 fun App() {
+    // Yerleşim sınıfı: yalnızca Android'de (masaüstü olmayan) mobil düzen; < 840dp tek bölme (telefon)
+    var widthPx by remember { mutableIntStateOf(0) }
+    val widthDp = with(androidx.compose.ui.platform.LocalDensity.current) { widthPx.toDp() }
+    val mobile  = !com.furcord.platform.isDesktopPlatform
+    val compact = mobile && widthDp < 840.dp
+    CompositionLocalProvider(
+        com.furcord.ui.LocalIsMobile provides mobile,
+        com.furcord.ui.LocalIsCompact provides compact,
+    ) {
+    Box(Modifier.fillMaxSize().onSizeChanged { widthPx = it.width }) {
     MaterialTheme(colorScheme = darkColorScheme(
         primary        = Color(0xFF7C5CF6),
         onPrimary      = Color(0xFFFFFFFF),
@@ -78,8 +108,12 @@ fun App() {
         error          = Color(0xFFED4245),
         onError        = Color(0xFFFFFFFF),
     )) {
-        // Pencere odak durumu — polling hızını kontrol eder
-        val windowFocused = LocalWindowInfo.current.isWindowFocused
+        // Pencere odak durumu — polling hızını kontrol eder.
+        // Android: pencere odağı diyalog/alt sayfa açılınca da kaybolur; bunun yerine Activity yaşam döngüsü
+        // (ön plan/arka plan) kullanılır → uygulama arka plandayken yoklamalar seyrelir.
+        val windowFocused = if (mobile) com.furcord.platform.AppLifecycle.foreground
+                            else LocalWindowInfo.current.isWindowFocused
+        var dmRequestToken by remember { mutableIntStateOf(0) }
         var authState   by remember { mutableStateOf<AppAuthState>(AppAuthState.Loading) }
         var serverState by remember { mutableStateOf<AppServerState>(AppServerState.None) }
         var dmTarget    by remember { mutableStateOf<DmTarget?>(null) }
@@ -95,21 +129,16 @@ fun App() {
             val restored = FirebaseAuth.restoreSession()
             if (restored != null) {
                 val profile = runCatching {
-                    FirestoreClient.getUserProfile(restored.uid, restored.idToken)
+                    FirestoreClient.getUserProfileDoc(restored.uid, restored.idToken)
                 }.getOrNull()
-                val user = if (profile != null)
-                    restored.copy(
-                        displayName = profile.first.ifEmpty { restored.displayName },
-                        photoURL    = profile.second.ifEmpty { restored.photoURL },
-                        nickname    = profile.third.ifEmpty { restored.nickname },
-                    )
-                else restored
+                val user = mergeCloudProfile(restored, profile)
                 authState = AppAuthState.Authenticated(user)
                 // Firestore'dan gelen güncel profili yerel dosyaya da yaz
                 FirebaseAuth.saveProfile(user.displayName, user.photoURL)
                 if (user.nickname.isNotEmpty()) FirebaseAuth.saveNickname(user.nickname)
-                // Kullanıcı kaydını Firestore'a yaz (her session restore'da güncellensin)
-                runCatching {
+                // Kullanıcı kaydını Firestore'a yaz (her session restore'da güncellensin).
+                // Profil okunamadıysa (ağ hatası) yazma: başka cihazda oluşan Furcord ID'nin üzerine yazılmasın.
+                if (profile != null) runCatching {
                     FirestoreClient.saveUserRecord(
                         uid         = user.uid,
                         displayName = user.displayName,
@@ -129,20 +158,15 @@ fun App() {
         LaunchedEffect(pendingProfileLoad) {
             val user = pendingProfileLoad ?: return@LaunchedEffect
             val profile = runCatching {
-                FirestoreClient.getUserProfile(user.uid, user.idToken)
+                FirestoreClient.getUserProfileDoc(user.uid, user.idToken)
             }.getOrNull()
-            val updatedUser = if (profile != null) {
-                user.copy(
-                    displayName = profile.first.ifEmpty { user.displayName },
-                    photoURL    = profile.second.ifEmpty { user.photoURL },
-                    nickname    = profile.third.ifEmpty { user.nickname },
-                )
-            } else user
+            val updatedUser = mergeCloudProfile(user, profile)
             authState = AppAuthState.Authenticated(updatedUser)
             // Profili yerel dosyaya kaydet
             FirebaseAuth.saveProfile(updatedUser.displayName, updatedUser.photoURL)
+            if (updatedUser.nickname.isNotEmpty()) FirebaseAuth.saveNickname(updatedUser.nickname)
             // Furcord ID'yi Firestore'a kaydet (getUserByFurcordId aramaları için)
-            runCatching {
+            if (profile != null) runCatching {
                 FirestoreClient.saveUserRecord(
                     uid         = updatedUser.uid,
                     displayName = updatedUser.displayName,
@@ -156,9 +180,17 @@ fun App() {
             pendingProfileLoad = null
         }
 
+        // Mobil: DM penceresi isteği (bildirim, "Mesaj gönder") Mesajlar sekmesine çevrilir
+        LaunchedEffect(dmWindowOpen) {
+            if (mobile && dmWindowOpen) { dmRequestToken++; dmWindowOpen = false }
+        }
+
         when (val state = authState) {
             is AppAuthState.Loading -> {
-                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Box(
+                    Modifier.fillMaxSize().then(if (mobile) Modifier.background(AppColors.BgMain) else Modifier),
+                    contentAlignment = Alignment.Center,
+                ) {
                     CircularProgressIndicator()
                 }
             }
@@ -213,6 +245,7 @@ fun App() {
                         if (newToken != null) {
                             DmRepository.updateToken(newToken)
                             com.furcord.auth.ServerUnreadRepository.updateToken(newToken)
+                            com.furcord.auth.RecentServers.updateToken(newToken)
                             authState = AppAuthState.Authenticated(currentUser.copy(idToken = newToken))
                         }
                         delay(45 * 60 * 1000L)
@@ -282,7 +315,12 @@ fun App() {
                 }
 
                 // Nickname setup dialog
-                if (showNicknameSetup) {
+                // Yeni cihazda giriş: takma ad buluttan (başka cihazdan) gelince kurulum penceresini kapat
+                LaunchedEffect(currentUser.nickname) {
+                    if (currentUser.nickname.isNotEmpty()) showNicknameSetup = false
+                }
+                // Profil henüz buluttan yükleniyorsa takma ad sorma (masaüstünde seçilmiş ad mobilde de gelir)
+                if (showNicknameSetup && pendingProfileLoad == null) {
                     NicknameSetupDialog(
                         uid = currentUser.uid,
                         email = currentUser.email,
@@ -295,10 +333,11 @@ fun App() {
                     return@MaterialTheme
                 }
 
-                // Güncelleme dialog'u — otomatik indir + kur
+                // Güncelleme dialog'u — otomatik indir + kur (hem masaüstü .msi hem mobil .apk)
                 if (pendingUpdate != null && !updateDismissed) {
                     val info = pendingUpdate!!
                     val scope = rememberCoroutineScope()
+                    var cachedInstaller by remember(info.downloadUrl) { mutableStateOf<java.io.File?>(null) }
                     AlertDialog(
                         onDismissRequest = { if (!updating) updateDismissed = true },
                         title = { Text("� Furcord Yeni Sürüm Yayında!") },
@@ -357,23 +396,33 @@ fun App() {
                             TextButton(
                                 enabled = !updating,
                                 onClick = {
-                                    updating = true; updateProgress = 0f; updateError = ""
+                                    updating = true; updateError = ""
                                     scope.launch {
-                                        val file = UpdateManager.downloadInstaller(info.downloadUrl) {
-                                            updateProgress = it
-                                        }
-                                        if (file == null) {
+                                        val readyFile = cachedInstaller?.takeIf { it.exists() && it.length() > 0L }
+                                            ?: run {
+                                                updateProgress = 0f
+                                                UpdateManager.downloadInstaller(info.downloadUrl) {
+                                                    updateProgress = it
+                                                }?.also { cachedInstaller = it }
+                                            }
+                                        if (readyFile == null) {
                                             updateError = "İndirme başarısız. Tekrar deneyin."
                                             updating = false
                                             return@launch
                                         }
-                                        val ok = UpdateManager.installMsi(file)
-                                        if (!ok) {
-                                            updateError = "Kurulum başarısız. Manuel kurulum gerekebilir."
+                                        if (com.furcord.platform.isDesktopPlatform) {
+                                            val ok = UpdateManager.installMsiAndRestart(readyFile)
+                                            if (!ok) {
+                                                updateError = "Kurulum başarısız. Manuel kurulum gerekebilir."
+                                                updating = false
+                                            }
+                                        } else {
+                                            val msg = com.furcord.platform.installApk(readyFile)
                                             updating = false
-                                            return@launch
+                                            if (msg != null) {
+                                                updateError = msg
+                                            }
                                         }
-                                        UpdateManager.restartApp()
                                     }
                                 },
                             ) { Text(if (updating) "Güncelleniyor…" else "Güncelle") }
@@ -395,6 +444,7 @@ fun App() {
 
                 val doSignOut: () -> Unit = {
                     FirebaseAuth.signOut()
+                    com.furcord.auth.RecentServers.unbindCloud()
                     DmRepository.stop()
                     com.furcord.auth.ServerUnreadRepository.stop()
                     voiceServer = null
@@ -402,12 +452,36 @@ fun App() {
                     authState   = AppAuthState.Unauthenticated
                 }
 
+                if (mobile) MobileShell(
+                    currentUser        = currentUser,
+                    hasUpdate          = pendingUpdate != null && !updateDismissed,
+                    latestVersionNotes = latestVersionNotes,
+                    latestVersionTag   = latestVersionTag,
+                    windowFocused      = windowFocused,
+                    serverState        = serverState,
+                    onServerState      = { serverState = it },
+                    voiceServer        = voiceServer,
+                    onVoiceServer      = { voiceServer = it },
+                    dmTarget           = dmTarget,
+                    dmRequestToken     = dmRequestToken,
+                    onOpenDm           = { uid, name ->
+                        DmRepository.markRead(listOf(currentUser.uid, uid).sorted().joinToString("_"))
+                        dmTarget = DmTarget(uid, name)
+                        dmRequestToken++
+                    },
+                    onUserUpdated      = { newName, newPhoto ->
+                        authState = AppAuthState.Authenticated(currentUser.copy(displayName = newName, photoURL = newPhoto))
+                        FirebaseAuth.saveProfile(newName, newPhoto)
+                    },
+                    onSignOut          = doSignOut,
+                ) else
                 Box(Modifier.fillMaxSize()) {
                     Row(Modifier.fillMaxSize()) {
 
                         // ── Sunucu rayı ──
                         var railServers by remember { mutableStateOf(com.furcord.auth.RecentServers.load()) }
-                        LaunchedEffect(serverState) { railServers = com.furcord.auth.RecentServers.load() }
+                        val railVersion by com.furcord.auth.RecentServers.version.collectAsState()
+                        LaunchedEffect(serverState, railVersion) { railServers = com.furcord.auth.RecentServers.load() }
 
                         ServerRail(
                             servers        = railServers,
@@ -509,5 +583,7 @@ fun App() {
                 }
             }
         }
+    }
+    }
     }
 }

@@ -7,7 +7,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.ImageBitmap
-import androidx.compose.ui.res.loadImageBitmap
+import com.furcord.platform.decodeImageBitmap
 import com.furcord.auth.ImageData
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -23,7 +23,7 @@ import java.io.File
  */
 object ImageCache {
     private const val MAX_ENTRIES = 200
-    private val dir = File(System.getProperty("user.home"), ".furcord/img_cache").also { it.mkdirs() }
+    private val dir = File(com.furcord.platform.appDataDir(), ".furcord/img_cache").also { it.mkdirs() }
 
     private val mem = object : LinkedHashMap<String, ImageBitmap>(128, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ImageBitmap>?) = size > MAX_ENTRIES
@@ -49,7 +49,7 @@ object ImageCache {
                     if (f.exists() && f.length() > 0) f.readBytes()
                     else ImageData.loadBytes(url).also { runCatching { f.writeBytes(it) } }
                 }
-                val bmp = loadImageBitmap(bytes.inputStream())
+                val bmp = decodeImageBitmap(bytes.inputStream())
                 synchronized(mem) { mem[key(url)] = bmp }
                 bmp
             }.getOrNull()

@@ -16,7 +16,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.res.loadImageBitmap
+import com.furcord.platform.decodeImageBitmap
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
@@ -40,10 +40,6 @@ import java.io.InputStream
 import java.net.InetAddress
 import java.net.URI
 import java.net.URLEncoder
-import java.net.http.HttpClient
-import java.net.http.HttpRequest
-import java.net.http.HttpResponse
-import java.time.Duration
 
 // ─────────────────────────────────────────────────────────────────────────────
 //  Bağlantı önizleme (YouTube, X/Twitter, OpenGraph). Tamamen istemci tarafı; Firestore kullanmaz.
@@ -67,12 +63,7 @@ fun firstUrl(text: String): String? =
     URL_REGEX.find(text)?.value?.trimEnd('.', ',', ')', '!', '?', ';', ':')
         ?.takeIf { it.length > 10 && !it.contains("firebasestorage.googleapis.com") }
 
-private fun openInBrowser(url: String) {
-    runCatching {
-        val d = java.awt.Desktop.getDesktop()
-        if (java.awt.Desktop.isDesktopSupported() && d.isSupported(java.awt.Desktop.Action.BROWSE)) d.browse(URI(url))
-    }
-}
+private fun openInBrowser(url: String) { com.furcord.platform.openUrlInBrowser(url) }
 
 object LinkPreviewCache {
     private const val MAX_ENTRIES = 150
@@ -86,10 +77,6 @@ object LinkPreviewCache {
     private val inflight = HashMap<String, CompletableDeferred<LinkPreviewData?>>()
     private val gate = Semaphore(3)
 
-    private val client: HttpClient = HttpClient.newBuilder()
-        .connectTimeout(Duration.ofSeconds(4))
-        .followRedirects(HttpClient.Redirect.NEVER)
-        .build()
 
     /** Önbellekte sonuç varsa (null = henüz yok; başarısızlıklar da "yok" döner ama [isKnown] true olur). */
     fun peek(url: String): LinkPreviewData? = synchronized(mem) { mem[url] }?.takeIf { it !== NONE }
@@ -130,25 +117,25 @@ object LinkPreviewCache {
         }.getOrDefault(false)
     }
 
-    private fun request(uri: URI, accept: String): HttpRequest =
-        HttpRequest.newBuilder(uri).timeout(Duration.ofSeconds(6))
-            .header("User-Agent", "Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)")
-            .header("Accept", accept).GET().build()
 
     /** Yönlendirmeleri elle (en çok 3) ve her adımda doğrulayarak izler. */
-    private fun open(url: String, accept: String): HttpResponse<InputStream>? {
+    private fun open(url: String, accept: String): com.furcord.platform.HttpResult? {
         var cur = URI(url)
         repeat(4) {
             if (!isSafe(cur)) return null
-            val resp = client.send(request(cur, accept), HttpResponse.BodyHandlers.ofInputStream())
-            val code = resp.statusCode()
+            val resp = com.furcord.platform.PlatformHttp.send(
+                "GET", cur.toString(),
+                mapOf("User-Agent" to "Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)", "Accept" to accept),
+                connectTimeoutSec = 4, timeoutSec = 6, followRedirects = false,
+            )
+            val code = resp.statusCode
             if (code in 300..399) {
-                val loc = resp.headers().firstValue("Location").orElse(null) ?: return null
-                runCatching { resp.body().close() }
+                val loc = resp.header("Location") ?: return null
+                resp.close()
                 cur = cur.resolve(loc)
                 return@repeat
             }
-            if (code !in 200..299) { runCatching { resp.body().close() }; return null }
+            if (code !in 200..299) { runCatching { resp.close() }; return null }
             return resp
         }
         return null
@@ -173,7 +160,7 @@ object LinkPreviewCache {
 
     private fun getText(url: String, accept: String = "application/json", max: Int = 128 * 1024): String? {
         val r = open(url, accept) ?: return null
-        return String(readBounded(r.body(), max), Charsets.UTF_8)
+        return String(readBounded(r.body, max), Charsets.UTF_8)
     }
 
     // ── Çekme ───────────────────────────────────────────────────────────────
@@ -197,13 +184,13 @@ object LinkPreviewCache {
         if (ImageCache.peek(url) != null) return
         runCatching {
             val r = open(url, "image/*") ?: return
-            val ct = r.headers().firstValue("Content-Type").orElse("")
-            if (ct.isNotEmpty() && !ct.startsWith("image/")) { r.body().close(); return }
-            val len = r.headers().firstValueAsLong("Content-Length").orElse(0)
-            if (len > MAX_THUMB) { r.body().close(); return }
-            val bytes = readBounded(r.body(), MAX_THUMB)
+            val ct = (r.header("Content-Type") ?: "")
+            if (ct.isNotEmpty() && !ct.startsWith("image/")) { r.body.close(); return }
+            val len = (r.header("Content-Length")?.toLongOrNull() ?: 0L)
+            if (len > MAX_THUMB) { r.body.close(); return }
+            val bytes = readBounded(r.body, MAX_THUMB)
             if (bytes.size >= MAX_THUMB) return
-            ImageCache.put(url, loadImageBitmap(bytes.inputStream()))
+            ImageCache.put(url, decodeImageBitmap(bytes.inputStream()))
         }
     }
 
@@ -248,15 +235,15 @@ object LinkPreviewCache {
 
     private fun fetchOpenGraph(url: String, host: String): LinkPreviewData? {
         val r = open(url, "text/html,image/*;q=0.8") ?: return null
-        val ct = r.headers().firstValue("Content-Type").orElse("").lowercase()
+        val ct = (r.header("Content-Type") ?: "").lowercase()
         if (ct.startsWith("image/")) {
-            r.body().close()
+            r.body.close()
             return LinkPreviewData(url, url.substringAfterLast('/').substringBefore('?').take(100), "", host, url, LinkKind.GENERIC)
         }
-        if (!ct.contains("text/html") && !ct.contains("application/xhtml")) { r.body().close(); return null }
+        if (!ct.contains("text/html") && !ct.contains("application/xhtml")) { r.body.close(); return null }
         val cs = Regex("charset=([\\w-]+)").find(ct)?.groupValues?.get(1)
             ?.let { runCatching { charset(it) }.getOrNull() } ?: Charsets.UTF_8
-        val html = String(readBounded(r.body(), MAX_HTML, "</head>"), cs)
+        val html = String(readBounded(r.body, MAX_HTML, "</head>"), cs)
         val metas = HashMap<String, String>()
         for (tag in Regex("(?is)<meta\\s+[^>]*>").findAll(html)) {
             val t = tag.value

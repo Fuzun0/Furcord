@@ -68,7 +68,7 @@ fun AddServerDialog(
     Dialog(onDismissRequest = { if (!loading) onDismiss() }) {
         Column(
             modifier = Modifier
-                .width(420.dp)
+                .widthIn(max = 420.dp).fillMaxWidth()
                 .clip(RoundedCornerShape(Radius.Large))
                 .background(AppColors.BgSidebar)
                 .padding(24.dp),

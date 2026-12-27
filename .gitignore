@@ -30,3 +30,13 @@ node_modules/
 # Web build/env
 web/dist/
 web/.env
+
+# Android
+*.apk
+*.aab
+.cxx/
+*.jks
+*.keystore
+keystore/
+keystore.properties
+build_log.txt

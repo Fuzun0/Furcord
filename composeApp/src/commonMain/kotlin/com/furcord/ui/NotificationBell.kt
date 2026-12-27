@@ -116,11 +116,46 @@ fun NotificationBell(
                 properties = PopupProperties(focusable = true, dismissOnClickOutside = true),
                 onDismissRequest = { showPanel = false },
             ) {
-                Column(
+                NotificationPanelContent(
+                    currentUser = currentUser, hasUpdate = hasUpdate,
+                    onJoinServer = onJoinServer, onOpenServer = onOpenServer,
+                    onClose = { showPanel = false },
                     modifier = Modifier
                         .width(320.dp)
                         .background(NB_BG, RoundedCornerShape(12.dp))
                         .padding(12.dp),
+                )
+            }
+        }
+    }
+}
+
+/** Bildirim paneli içeriği — çan açılır penceresinde ve mobil "Bildirimler" ekranında ortak. */
+@Composable
+fun NotificationPanelContent(
+    currentUser: AuthUser,
+    hasUpdate: Boolean = false,
+    onJoinServer: ((serverId: String, serverName: String) -> Unit)? = null,
+    onOpenServer: ((serverId: String, serverName: String) -> Unit)? = null,
+    onClose: () -> Unit = {},
+    modifier: Modifier = Modifier,
+    fillHeight: Boolean = false,
+) {
+    val scope = rememberCoroutineScope()
+    val friendRequests by com.furcord.auth.NotificationPoller.friendRequests.collectAsState()
+    val serverInvites  by com.furcord.auth.NotificationPoller.serverInvites.collectAsState()
+    val joinRequests   by com.furcord.auth.NotificationPoller.joinRequests.collectAsState()
+    val mentions       by com.furcord.auth.NotificationPoller.mentions.collectAsState()
+    val streamRequests by com.furcord.auth.NotificationPoller.streamRequests.collectAsState()
+    val unreadServers  by com.furcord.auth.ServerUnreadRepository.unreadServers.collectAsState()
+    var expandFriends   by remember { mutableStateOf(true) }
+    var expandInvites   by remember { mutableStateOf(true) }
+    var expandedFriendUid   by remember { mutableStateOf<String?>(null) }
+    var expandedInviteId    by remember { mutableStateOf<String?>(null) }
+    val totalCount = friendRequests.size + serverInvites.size + joinRequests.size + streamRequests.size + mentions.size + unreadServers.size + (if (hasUpdate) 1 else 0)
+
+                Column(
+                    modifier = modifier,
                 ) {
                     // Başlık
                     Row(
@@ -150,7 +185,7 @@ fun NotificationBell(
                             }
                         }
                     } else {
-                        LazyColumn(Modifier.heightIn(max = 400.dp)) {
+                        LazyColumn(if (fillHeight) Modifier.weight(1f) else Modifier.heightIn(max = 400.dp)) {
 
                             // ── Arkadaşlık İstekleri ──────────────────────
                             if (friendRequests.isNotEmpty()) {
@@ -321,7 +356,7 @@ fun NotificationBell(
                                                     FirestoreClient.removeServerInviteNotif(currentUser.uid, inv.serverId, currentUser.idToken)
                                                     com.furcord.auth.NotificationPoller.dropServerInvite(inv.serverId)
                                                     if (expandedInviteId == inv.serverId) expandedInviteId = null
-                                                    showPanel = false
+                                                    onClose()
                                                     onJoinServer?.invoke(inv.serverId, inv.serverName)
                                                 }
                                             },
@@ -376,7 +411,7 @@ fun NotificationBell(
                                         onClick = {
                                             com.furcord.auth.ServerUnreadRepository.dismissMention(m)
                                             com.furcord.auth.ServerUnreadRepository.markRead(m.serverId)
-                                            showPanel = false
+                                            onClose()
                                             onOpenServer?.invoke(m.serverId, m.serverName)
                                         },
                                     )
@@ -409,7 +444,7 @@ fun NotificationBell(
                                         s = s,
                                         onClick = {
                                             com.furcord.auth.ServerUnreadRepository.markRead(s.serverId)
-                                            showPanel = false
+                                            onClose()
                                             onOpenServer?.invoke(s.serverId, s.serverName)
                                         },
                                     )
@@ -418,9 +453,18 @@ fun NotificationBell(
                         }
                     }
                 }
-            }
-        }
-    }
+}
+
+/** Toplam bildirim sayısı (çan rozeti / mobil alt çubuk rozeti). */
+@Composable
+fun rememberNotificationCount(hasUpdate: Boolean = false): Int {
+    val f by com.furcord.auth.NotificationPoller.friendRequests.collectAsState()
+    val i by com.furcord.auth.NotificationPoller.serverInvites.collectAsState()
+    val j by com.furcord.auth.NotificationPoller.joinRequests.collectAsState()
+    val m by com.furcord.auth.NotificationPoller.mentions.collectAsState()
+    val s by com.furcord.auth.NotificationPoller.streamRequests.collectAsState()
+    val u by com.furcord.auth.ServerUnreadRepository.unreadServers.collectAsState()
+    return f.size + i.size + j.size + m.size + s.size + u.size + (if (hasUpdate) 1 else 0)
 }
 
 // ── Arkadaşlık isteği satırı ──────────────────────────────────────────────────

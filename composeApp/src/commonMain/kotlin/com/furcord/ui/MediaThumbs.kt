@@ -1,7 +1,7 @@
 package com.furcord.ui
 
 import androidx.compose.ui.graphics.ImageBitmap
-import androidx.compose.ui.res.loadImageBitmap
+import com.furcord.platform.decodeImageBitmap
 import com.furcord.download.Attachments
 import com.furcord.download.DownloadManager
 import kotlinx.coroutines.Dispatchers
@@ -18,7 +18,7 @@ import java.util.concurrent.TimeUnit
  * aynı video için bir daha ffmpeg çalıştırılmaz. Üretim tek tek yapılır (CPU'yu yormaz).
  */
 object MediaThumbs {
-    private val dir = File(System.getProperty("user.home"), ".furcord/thumbs").also { it.mkdirs() }
+    private val dir = File(com.furcord.platform.appDataDir(), ".furcord/thumbs").also { it.mkdirs() }
     private val gate = Semaphore(1)
     private val mem = object : LinkedHashMap<String, ImageBitmap>(32, 0.75f, true) {
         override fun removeEldestEntry(e: MutableMap.MutableEntry<String, ImageBitmap>?) = size > 60
@@ -49,11 +49,14 @@ object MediaThumbs {
                     gate.withPermit {
                         if (out.exists() && out.length() > 0L) return@withPermit
                         val video = source()
-                        if (DownloadManager.ensureFfmpeg { } != null) error("ffmpeg yok")
-                        grab(video, out)
+                        if (com.furcord.platform.PlatformMedia.ensureTrimReady { } != null) error("medya motoru yok")
+                        val grabbed = com.furcord.platform.PlatformMedia.grabFrame(video, 1.0, out, 480)
+                            ?: com.furcord.platform.PlatformMedia.grabFrame(video, 0.0, out, 480)
+                        if (grabbed != null) return@runCatching grabbed
+                        if (!out.exists() || out.length() == 0L) error("Kare alınamadı")
                     }
                 }
-                out.inputStream().use { loadImageBitmap(it) }
+                out.inputStream().use { decodeImageBitmap(it) }
             }.getOrNull()
             if (bmp != null) synchronized(mem) { mem[key] = bmp } else failed += key
             bmp

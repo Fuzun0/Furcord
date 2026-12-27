@@ -77,10 +77,6 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.awt.FileDialog
-import java.awt.Frame
-import java.awt.Toolkit
-import java.awt.datatransfer.StringSelection
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -99,6 +95,19 @@ import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.AddReaction
 import androidx.compose.material.icons.automirrored.outlined.Reply
 import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material.icons.filled.Menu
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.filled.Groups
+import androidx.compose.material.icons.filled.Headset as HeadsetFilled
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.outlined.Delete
+import androidx.compose.material.icons.outlined.Poll
+import androidx.compose.material.icons.outlined.Chat
+import androidx.compose.material.icons.outlined.PersonAddAlt1
+import androidx.compose.material.icons.outlined.Tv
+import androidx.compose.material.icons.outlined.Gavel
+import com.furcord.platform.PlatformBackHandler
 
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -356,6 +365,8 @@ private fun ChannelRow(
     currentUid: String,
     onClick: () -> Unit,
     onUserRightClick: ((ActiveUser) -> Unit)? = null,
+    onUserTap: ((ActiveUser) -> Unit)? = null,
+    mobile: Boolean = false,
     speakingSet: Set<Int> = emptySet(),
     liveUids: Set<String> = emptySet(),
     onLiveClick: (ActiveUser) -> Unit = {},
@@ -410,18 +421,19 @@ private fun ChannelRow(
                     } else Modifier
                 )
                 .clickable(onClick = onClick)
-                .padding(horizontal = 8.dp, vertical = 6.dp),
+                .onLongPress(channel.id, mobile && onChannelRightClick != null) { onChannelRightClick?.invoke() }
+                .padding(horizontal = 8.dp, vertical = if (mobile) 13.dp else 6.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Text(
                 text = if (isConnected) "🔊" else "🔈",
-                fontSize = 16.sp,
+                fontSize = if (mobile) 20.sp else 16.sp,
                 color = if (isConnected) AppColors.Online else AppColors.TextMuted,
             )
             Text(
                 text = channel.name,
-                fontSize = 15.sp,
+                fontSize = if (mobile) 16.sp else 15.sp,
                 color = when {
                     isConnected -> AppColors.Online
                     isSelected  -> AppColors.TextPrimary
@@ -454,9 +466,14 @@ private fun ChannelRow(
                     modifier = Modifier
                         .fillMaxWidth()
                         .onGloballyPositioned { rowWinPos = it.positionInWindow() }
+                        .then(
+                            if (mobile && !isSelf && onUserTap != null)
+                                Modifier.clickable { onUserTap(u) }.heightIn(min = 48.dp)
+                            else Modifier
+                        )
                         .padding(start = 30.dp, end = 8.dp, top = 2.dp, bottom = 2.dp)
                         .then(
-                            if (!isSelf && onUserRightClick != null) {
+                            if (!isSelf && onUserRightClick != null && !mobile) {
                                 Modifier.pointerInput(u.uid) {
                                     awaitPointerEventScope {
                                         while (true) {
@@ -490,17 +507,18 @@ private fun ChannelRow(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     val isSpeaking = speakingSet.contains(u.uid.hashCode())
-                    Box(modifier = Modifier.size(38.dp), contentAlignment = Alignment.Center) {
+                    val av = if (mobile) 36 else 30
+                    Box(modifier = Modifier.size((av + 8).dp), contentAlignment = Alignment.Center) {
                         if (isSpeaking) {
-                            Box(Modifier.size(38.dp).border(1.5.dp, AppColors.Online, CircleShape))
+                            Box(Modifier.size((av + 8).dp).border(1.5.dp, AppColors.Online, CircleShape))
                         }
-                        Box(modifier = Modifier.size(30.dp).clip(CircleShape)) {
-                            UserAvatar(displayName = u.username, photoURL = u.photoURL, size = 30)
+                        Box(modifier = Modifier.size(av.dp).clip(CircleShape)) {
+                            UserAvatar(displayName = u.username, photoURL = u.photoURL, size = av)
                         }
                     }
                     Text(
                         text = if (isSelf) "${u.username} (sen)" else u.username,
-                        fontSize = 12.sp,
+                        fontSize = if (mobile) 14.sp else 12.sp,
                         color = when {
                             isSelf || isSpeaking -> AppColors.Online
                             else -> Color(0xFFB5BAC1)
@@ -584,6 +602,23 @@ private fun MessageRow(
     onVote: (ChatMessage, Int) -> Unit = { _, _ -> },
 ) {
     var showEmoji by remember { mutableStateOf(false) }
+    val mobile = LocalIsMobile.current
+    var actionSheet by remember { mutableStateOf(false) }
+    var emojiSheet by remember { mutableStateOf(false) }
+    val sendable = !msg.id.startsWith("pending-") && !msg.id.startsWith("img-pending-")
+    if (actionSheet) {
+        ActionSheet(
+            onDismiss = { actionSheet = false },
+            header = { if (sendable) QuickReactionRow { actionSheet = false; onReact(msg, it) } },
+            actions = buildList {
+                add(SheetAction("Yanıtla", Icons.AutoMirrored.Outlined.Reply) { onReply(msg) })
+                if (msg.text.isNotBlank()) add(SheetAction("Kopyala", Icons.Outlined.ContentCopy) { onCopy(msg) })
+                if (sendable) add(SheetAction("Tepki ekle", Icons.Outlined.AddReaction) { emojiSheet = true })
+                if (msg.imageUrl.isNotBlank() && sendable) add(SheetAction("İndir", Icons.Default.Download) { onDownload(msg) })
+            },
+        )
+    }
+    if (emojiSheet) EmojiPickerSheet({ emojiSheet = false }) { onReact(msg, it) }
     val timeStr = remember(msg.timestamp) {
         SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(msg.timestamp))
     }
@@ -600,6 +635,7 @@ private fun MessageRow(
             .fillMaxWidth()
             .hoverable(interactionSource)
             .background(if (hovered) Color.White.copy(alpha = 0.025f) else Color.Transparent)
+            .onLongPress(msg.id, mobile) { actionSheet = true }
             .pointerInput(msg.id) {
                 awaitPointerEventScope {
                     while (true) {
@@ -618,15 +654,15 @@ private fun MessageRow(
     ) {
         Column(
             Modifier.fillMaxWidth().padding(
-                start = 20.dp, end = 20.dp,
-                top = if (showHeader) 10.dp else 1.dp, bottom = 1.dp,
+                start = if (mobile) 12.dp else 20.dp, end = if (mobile) 12.dp else 20.dp,
+                top = if (showHeader) (if (mobile) 12.dp else 10.dp) else (if (mobile) 3.dp else 1.dp), bottom = if (mobile) 3.dp else 1.dp,
             )
         ) {
             // Yanıt alıntısı
             if (msg.replyToId.isNotBlank()) {
                 Row(
                     Modifier
-                        .padding(start = 52.dp, bottom = 4.dp)
+                        .padding(start = if (mobile) 48.dp else 52.dp, bottom = 4.dp)
                         .clip(RoundedCornerShape(Radius.Small))
                         .background(AppColors.BgSidebar)
                         .padding(horizontal = 8.dp, vertical = 4.dp),
@@ -642,11 +678,11 @@ private fun MessageRow(
                 }
             }
 
-            Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.Top) {
+            Row(horizontalArrangement = Arrangement.spacedBy(if (mobile) 10.dp else 12.dp), verticalAlignment = Alignment.Top) {
                 // Avatar sütunu (gruplanmış mesajda hover'da saat gösterir)
-                Box(Modifier.width(40.dp), contentAlignment = Alignment.TopCenter) {
+                Box(Modifier.width(if (mobile) 38.dp else 40.dp), contentAlignment = Alignment.TopCenter) {
                     if (showHeader) {
-                        UserAvatar(displayName = msg.username, photoURL = msg.photoURL, size = 40)
+                        UserAvatar(displayName = msg.username, photoURL = msg.photoURL, size = if (mobile) 38 else 40)
                     } else if (hovered) {
                         Text(timeStr, fontSize = 10.sp, color = AppColors.TextTimestamp,
                             modifier = Modifier.padding(top = 3.dp))
@@ -668,7 +704,7 @@ private fun MessageRow(
                         Spacer(Modifier.height(2.dp))
                         PollCard(msg, myUid, onVote = { onVote(msg, it) })
                     } else if (msg.text.isNotBlank()) {
-                        LinkifiedText(msg.text, fontSize = 14.sp, lineHeight = 20.sp,
+                        LinkifiedText(msg.text, fontSize = if (mobile) 15.sp else 14.sp, lineHeight = if (mobile) 21.sp else 20.sp,
                             color = AppColors.TextSecondary)
                         if (!msg.id.startsWith("pending-")) LinkPreviewCard(msg.text)
                     }
@@ -721,7 +757,7 @@ private fun MessageRow(
         }
 
         DropdownMenu(
-            expanded = showContextMenu,
+            expanded = showContextMenu && !mobile,
             onDismissRequest = { showContextMenu = false },
             offset = menuOffset,
         ) {
@@ -740,7 +776,7 @@ private fun MessageRow(
 // ─────────────────────────────────────────────────────────────────────────────
 // Disk + bellek önbellekli resim yükleyici
 // ─────────────────────────────────────────────────────────────────────────────
-private val imgCacheDir = java.io.File(System.getProperty("user.home"), ".furcord/img_cache")
+private val imgCacheDir = java.io.File(com.furcord.platform.appDataDir(), ".furcord/img_cache")
     .also { it.mkdirs() }
 
 @Composable
@@ -837,12 +873,7 @@ private fun ServerSettingsDialog(
                     enabled = !saving,
                     onClick = {
                         scope.launch(kotlinx.coroutines.Dispatchers.IO) {
-                            val dialog = FileDialog(null as Frame?, "Sunucu Görseli Seç", FileDialog.LOAD)
-                            dialog.file = "*.jpg;*.jpeg;*.png;*.webp"
-                            dialog.isVisible = true
-                            val selectedFile = dialog.directory?.let { dir ->
-                                dialog.file?.let { name -> File(dir, name) }
-                            } ?: return@launch
+                            val selectedFile = com.furcord.platform.pickFile("Sunucu Görseli Seç", com.furcord.platform.PickKind.Image) ?: return@launch
                             if (!selectedFile.exists()) return@launch
                             withContext(kotlinx.coroutines.Dispatchers.Main) {
                                 saving = true; error = ""; saved = false
@@ -896,6 +927,9 @@ private object VoiceSession {
     @Volatile var disconnect: (suspend () -> Unit)? = null
 }
 
+/** Dar (telefon) ekranda sunucu içi gezinme: kanal listesi → sohbet / ses ekranı. */
+private enum class MobilePane { Channels, Chat, Voice }
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Main screen
 // ─────────────────────────────────────────────────────────────────────────────
@@ -911,7 +945,15 @@ fun ServerDetailScreen(
     onSignOut: (() -> Unit)? = null,
     onVoiceConnectedChange: (Boolean) -> Unit = {},
     onJoinServer: ((serverId: String, serverName: String) -> Unit)? = null,
+    /** Mobil kabuk: bu ekran şu an görünür mü (ses bağlantısı için gizli kompoze edilenler false). */
+    isVisible: Boolean = true,
 ) {
+    val isMobile = LocalIsMobile.current
+    val compact  = LocalIsCompact.current
+    var mobilePane by remember { mutableStateOf(MobilePane.Channels) }
+    var showMembersSheet by remember { mutableStateOf(false) }
+    var voiceError by remember { mutableStateOf("") }
+    var channelSheetUser by remember { mutableStateOf<ActiveUser?>(null) }
     val scope = rememberCoroutineScope()
     // Token yenilenince uzun yaşayan coroutine'ler de güncel token'ı görsün (eski token → 401 → kullanıcı kaybolma)
     @Suppress("NAME_SHADOWING")
@@ -1018,16 +1060,20 @@ fun ServerDetailScreen(
     var showShareMenu        by remember { mutableStateOf(false) }
     var showPiP              by remember { mutableStateOf(false) }
     var isAttemptingReceive  by remember { mutableStateOf(false) }
+    var remoteBroadcastingUids by remember { mutableStateOf<Set<String>>(emptySet()) }
     val broadcastingUidHash  by ScreenShareManager.broadcastingUidHash.collectAsState()
-    // Yayın yapan kullanıcılar: başkaları (duyuru hash'i) + ben (yayın açıksa)
+    // Yayın yapan kullanıcılar: Firestore sinyali + UDP duyuru hash'i + kendi açık yayınım
     val liveUids: Set<String> = channelUsers.values.flatten()
-        .filter { (broadcastingUidHash != 0 && it.uid.hashCode() == broadcastingUidHash) ||
-                  (isScreenSharing && it.uid == currentUser.uid) }
+        .filter {
+            it.uid in remoteBroadcastingUids ||
+            (broadcastingUidHash != 0 && it.uid.hashCode() == broadcastingUidHash) ||
+            (isScreenSharing && it.uid == currentUser.uid)
+        }
         .map { it.uid }.toSet()
 
-    // Yayın bittiğinde (broadcastingUidHash sıfırlanınca) izleme durumunu temizle
-    LaunchedEffect(broadcastingUidHash) {
-        if (broadcastingUidHash == 0 && isAttemptingReceive) {
+    // Yayın bittiğinde (hem UDP duyurusu hem Firestore sinyali kapandığında) izleme durumunu temizle
+    LaunchedEffect(broadcastingUidHash, remoteBroadcastingUids) {
+        if (broadcastingUidHash == 0 && remoteBroadcastingUids.isEmpty() && isAttemptingReceive) {
             isAttemptingReceive = false
             showPiP = false
         }
@@ -1147,12 +1193,33 @@ fun ServerDetailScreen(
         )
     }
 
-    // Yayın bitince (her yolla) yayın sohbeti silinir
+    // Yayın durumunu Firestore voicePeers kaydına da yaz (UDP ulaşmadan önce bile karşı taraf "YAYINDA" görsün)
+    LaunchedEffect(isScreenSharing, connectedChannelId) {
+        val cid = connectedChannelId ?: return@LaunchedEffect
+        if (isScreenSharing) {
+            // Android'de sistem ekran yakalama izni onaylanana dek bekle; reddedilirse yazma
+            var waited = 0
+            while (ScreenShareManager.isActive && ScreenShareManager.localFrame.value == null && waited < 15_000) {
+                delay(250); waited += 250
+            }
+            if (ScreenShareManager.isActive && connectedChannelId == cid) {
+                runCatching { FirestoreClient.setBroadcastingStatus(serverId, currentUser.uid, true, currentUser.idToken) }
+            }
+        } else {
+            runCatching { FirestoreClient.setBroadcastingStatus(serverId, currentUser.uid, false, currentUser.idToken) }
+        }
+    }
+
+    // Yayın bitince (her yolla) yayın sohbeti silinir ve Firestore yayın bayrağı kapatılır
     DisposableEffect(isScreenSharing) {
         val wasSharing = isScreenSharing
         val token = currentUser.idToken
+        val myUid = currentUser.uid
         onDispose {
-            if (wasSharing) GlobalScope.launch { runCatching { FirestoreClient.clearStreamChat(serverId, token) } }
+            if (wasSharing) GlobalScope.launch {
+                runCatching { FirestoreClient.setBroadcastingStatus(serverId, myUid, false, token) }
+                runCatching { FirestoreClient.clearStreamChat(serverId, token) }
+            }
         }
     }
 
@@ -1194,7 +1261,7 @@ fun ServerDetailScreen(
     // Yayın oynatıcısını (yeniden) aç: yayıncı için önizleme, izleyici için yayını izle
     fun openStreamFor(u: ActiveUser) {
         if (u.uid != currentUser.uid) {
-            ScreenShareManager.startReceiver()
+            ScreenShareManager.watchUser(u.uid.hashCode())
             isAttemptingReceive = true
         }
         showPiP = true
@@ -1557,12 +1624,11 @@ fun ServerDetailScreen(
     LaunchedEffect(connectedChannelId) {
         val cid = connectedChannelId
         if (cid == null) {
+            remoteBroadcastingUids = emptySet()
             VoiceEngine.updatePeers(emptyList())
             return@LaunchedEffect
         }
-        // peer kayıtları YALNIZCA katılımcı listesi değişince okunur (biri girdi/çıktı).
-        // Liste aynıysa sorgu yok. Giren kişinin peer kaydı birkaç saniye geç yazılabildiği için,
-        // eksik peer varsa önce 2 sn arayla (10 deneme), sonra 10 sn arayla yeniden denenir.
+        // Katılımcı değiştiğinde hemen, kanalda başka kişi varken de yayın/IP güncellemeleri için 3.5 sn'de bir okunur.
         var lastUids: Set<String>? = null
         var lastFetchMs = 0L
         var lastPeerCount = 0
@@ -1573,11 +1639,15 @@ fun ServerDetailScreen(
             val changed = uids != lastUids
             val retryDue = !changed && lastPeerCount < uids.size &&
                 now - lastFetchMs >= (if (retries < 10) 2_000L else 10_000L)
-            if (changed || retryDue) {
+            val periodicRefresh = !changed && uids.isNotEmpty() && now - lastFetchMs >= 3_500L
+            if (changed || retryDue || periodicRefresh) {
                 try {
                     val peers = FirestoreClient.getVoicePeers(serverId, cid, currentUser.idToken)
                         .filter { it.uid != currentUser.uid }
                     VoiceEngine.updatePeers(peers)
+                    val liveFromFs = peers.filter { it.isBroadcasting }.map { it.uid }.toSet()
+                    remoteBroadcastingUids = liveFromFs
+                    liveFromFs.firstOrNull()?.let { ScreenShareManager.hintBroadcaster(it.hashCode()) }
                     lastUids = uids
                     lastPeerCount = peers.size
                     retries = if (changed) 0 else retries + 1
@@ -1589,8 +1659,29 @@ fun ServerDetailScreen(
     }
 
     // ── Sync mute/deafen state with VoiceEngine ───────────────────────────────
-    LaunchedEffect(isMuted)    { VoiceEngine.isMuted    = isMuted    }
-    LaunchedEffect(isDeafened) { VoiceEngine.isDeafened = isDeafened }
+    // Yalnızca bu ekranın bağlı olduğu bir ses oturumu varken motora yazılır (başka sunucu ekranı açılınca
+    // bağlı oturumun sessiz/sağır durumu sıfırlanmasın); bağlanınca arayüzdeki durum motora uygulanır.
+    LaunchedEffect(isMuted, connectedChannelId)    { if (connectedChannelId != null) VoiceEngine.isMuted    = isMuted    }
+    LaunchedEffect(isDeafened, connectedChannelId) { if (connectedChannelId != null) VoiceEngine.isDeafened = isDeafened }
+
+    // VoiceEngine bayrakları arayüz dışında da değişebilir (Android ses odağı kaybı, bağlantı kopması):
+    // arayüz düğmeleri gerçek durumu yansıtsın. Yalnızca motordaki DEĞİŞİKLİĞE tepki verir → kullanıcı
+    // dokunuşuyla yarışmaz. Mobilde ayrıca son ses hatası (VoiceEngine.lastError) yüzeye çıkarılır.
+    LaunchedEffect(Unit) {
+        var lastM = VoiceEngine.isMuted
+        var lastD = VoiceEngine.isDeafened
+        while (isActive) {
+            delay(300)
+            val em = VoiceEngine.isMuted
+            val ed = VoiceEngine.isDeafened
+            if (em != lastM) { lastM = em; if (isMuted != em) isMuted = em }
+            if (ed != lastD) { lastD = ed; if (isDeafened != ed) isDeafened = ed }
+            if (isMobile && connectedChannelId != null) {
+                val e = VoiceEngine.lastError
+                if (e != voiceError) voiceError = e
+            }
+        }
+    }
 
     // ── Sunucu sahipliğini yükle ──────────────────────────────────────────────
     LaunchedEffect(serverId) {
@@ -1765,9 +1856,11 @@ fun ServerDetailScreen(
             showTextChannel    = false   // ses kanalına geçildiğinde # genel deselect
             VoiceSession.ownerServerId = serverId
             VoiceSession.disconnect    = { leaveChannelSuspend() }
+            VoiceEngine.channelLabel   = ch.name
+            VoiceEngine.externalDisconnect = { scope.launch { leaveChannelSuspend() } }
             // Opsiyonel relay: JVM argümanlarıyla verilebilir.
-            val relayHost = System.getProperty("furcord.relay.host")?.trim().orEmpty()
-            val relayPort = System.getProperty("furcord.relay.port")?.toIntOrNull()
+            val relayHost = com.furcord.platform.PlatformConfig.get("relay.host")?.trim().orEmpty()
+            val relayPort = com.furcord.platform.PlatformConfig.get("relay.port")?.toIntOrNull()
             VoiceEngine.relayServer = if (relayHost.isNotEmpty() && relayPort != null) {
                 relayHost to relayPort
             } else {
@@ -1778,12 +1871,15 @@ fun ServerDetailScreen(
             if (started) {
                 runCatching {
                     FirestoreClient.setVoicePeer(
-                        serverId  = serverId,
-                        channelId = ch.id,
-                        uid       = currentUser.uid,
-                        ip        = VoiceEngine.localPublicIp,
-                        port      = VoiceEngine.localPort,
-                        idToken   = currentUser.idToken,
+                        serverId       = serverId,
+                        channelId      = ch.id,
+                        uid            = currentUser.uid,
+                        ip             = VoiceEngine.localPublicIp,
+                        port           = VoiceEngine.localPort,
+                        idToken        = currentUser.idToken,
+                        lanIp          = VoiceEngine.localLanIp,
+                        lanPort        = VoiceEngine.localLanPort,
+                        isBroadcasting = isScreenSharing,
                     )
                 }
             }
@@ -1907,11 +2003,7 @@ fun ServerDetailScreen(
     fun sendImage() {
         if (sendingImage) return
         scope.launch(Dispatchers.IO) {
-            val dialog = FileDialog(null as Frame?, "Dosya Seç (görsel, GIF, video…)", FileDialog.LOAD)
-            dialog.isVisible = true
-            val selectedFile = dialog.directory?.let { dir ->
-                dialog.file?.let { name -> java.io.File(dir, name) }
-            } ?: return@launch
+            val selectedFile = com.furcord.platform.pickFile("Dosya Seç (görsel, GIF, video…)") ?: return@launch
             sendFilesSequential(listOf(selectedFile))
         }
     }
@@ -2175,25 +2267,73 @@ fun ServerDetailScreen(
     val displayName      = displayNickname
     val initial          = displayName.firstOrNull()?.uppercaseChar() ?: '?'
 
+    // ── Mobil: geri tuşu, tam ekran bayrağı, mini ses çubuğu aynası ──────────
+    PlatformBackHandler(enabled = compact && isVisible && mobilePane != MobilePane.Channels && !MobileChrome.drawerOpen) {
+        mobilePane = MobilePane.Channels
+    }
+    DisposableEffect(serverId, compact, isVisible, mobilePane) {
+        MobileChrome.setImmersive("srv_$serverId", compact && isVisible && mobilePane != MobilePane.Channels)
+        onDispose { MobileChrome.immersive.remove("srv_$serverId") }
+    }
+    if (isMobile) {
+        val voiceReq = MobileVoice.openRequest
+        LaunchedEffect(voiceReq) {
+            if (voiceReq > 0 && isVisible && connectedChannelId != null) {
+                selectedChannelId = connectedChannelId; showTextChannel = false; mobilePane = MobilePane.Voice
+            }
+        }
+        LaunchedEffect(connectedChannelId, connectedChannel?.name) {
+            if (connectedChannelId != null) {
+                MobileVoice.connected = true
+                MobileVoice.serverId = serverId
+                MobileVoice.channelName = connectedChannel?.name.orEmpty()
+                MobileVoice.toggleMute = { isMuted = !isMuted }
+                MobileVoice.toggleDeafen = { isDeafened = !isDeafened }
+                MobileVoice.toggleShare = {
+                    if (isScreenSharing) { ScreenShareManager.stop(); isScreenSharing = false } else showSharePicker = true
+                }
+                MobileVoice.disconnect = { leaveChannel() }
+            } else if (MobileVoice.serverId == serverId) {
+                MobileVoice.clear()
+                voiceError = ""
+            }
+        }
+        LaunchedEffect(isMuted, isDeafened, isScreenSharing, voiceTimerStr, voiceError, connectedChannelId) {
+            if (connectedChannelId != null) {
+                MobileVoice.muted = isMuted; MobileVoice.deafened = isDeafened
+                MobileVoice.sharing = isScreenSharing; MobileVoice.timer = voiceTimerStr
+                MobileVoice.error = voiceError
+            }
+        }
+        DisposableEffect(serverId) { onDispose { if (MobileVoice.serverId == serverId) MobileVoice.clear() } }
+    }
+    val showText = if (compact) mobilePane == MobilePane.Chat else showTextChannel
+
     var sidebarWidth by remember { mutableStateOf(AppPrefs.sidebarWidthDp) }
     val sidebarDensity = androidx.compose.ui.platform.LocalDensity.current.density
     Box(modifier = Modifier.fillMaxSize().onGloballyPositioned { rootOffset = it.positionInWindow() }) {
     Row(modifier = Modifier.fillMaxSize()) {
 
         // ── Left sidebar ──────────────────────────────────────────────────────
-        Box {
+        if (!compact || mobilePane == MobilePane.Channels) {
+        Box(if (compact) Modifier.weight(1f).fillMaxHeight() else Modifier) {
         Column(
-            modifier = Modifier
-                .width(sidebarWidth.dp)
+            modifier = (if (compact) Modifier.fillMaxWidth() else Modifier.width(sidebarWidth.dp))
                 .fillMaxHeight()
                 .background(AppColors.BgSidebar),
         ) {
             // Server name header
             Row(
-                modifier = Modifier.fillMaxWidth().height(52.dp).padding(horizontal = 14.dp),
+                modifier = Modifier.fillMaxWidth().height(if (isMobile) 60.dp else 52.dp).padding(horizontal = if (isMobile) 8.dp else 14.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
+                // Mobil: sunucu çekmecesini (sunucu listesi) açan menü düğmesi
+                if (compact) {
+                    IconButton(onClick = { MobileChrome.openDrawer?.invoke() }, modifier = Modifier.size(48.dp)) {
+                        Icon(Icons.Default.Menu, "Sunucular", tint = AppColors.TextPrimary)
+                    }
+                }
                 // Sunucu ikonu — görsel varsa daire, yoksa harf fallback
                 AsyncServerIcon(
                     imageUrl = serverImageUrl,
@@ -2202,15 +2342,16 @@ fun ServerDetailScreen(
                 )
                 Text(
                         text = serverName,
-                        fontSize = 15.sp,
+                        fontSize = if (isMobile) 17.sp else 15.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = AppColors.TextPrimary,
                         modifier = Modifier.weight(1f),
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                 )
-                // Notification bell
-                NotificationBell(
+                // Notification bell (mobilde sağ üstteki zil → tam ekran bildirim ekranı)
+                if (isMobile) MobileBellButton()
+                if (!isMobile) NotificationBell(
                     currentUser = currentUser,
                     hasUpdate = hasUpdate,
                     onJoinServer = { sid, sname ->
@@ -2227,14 +2368,14 @@ fun ServerDetailScreen(
              
                 // Invite button — yalnızca sunucu sahibi
                 if (isOwner) {
-                    IconButton(onClick = { showInviteDialog = true }, modifier = Modifier.size(28.dp)) {
-                        Icon(Icons.Outlined.PersonAddAlt, "Davet", tint = AppColors.TextMuted, modifier = Modifier.size(18.dp))
+                    IconButton(onClick = { showInviteDialog = true }, modifier = Modifier.size(if (isMobile) 48.dp else 28.dp)) {
+                        Icon(Icons.Outlined.PersonAddAlt, "Davet", tint = AppColors.TextMuted, modifier = Modifier.size(if (isMobile) 24.dp else 18.dp))
                     }
                 }
                 // Server settings (only owner)
                 if (isOwner) {
-                    IconButton(onClick = { showServerSettingsDialog = true }, modifier = Modifier.size(28.dp)) {
-                        Icon(Icons.Outlined.Settings, "Ayarlar", tint = AppColors.TextMuted, modifier = Modifier.size(18.dp))
+                    IconButton(onClick = { showServerSettingsDialog = true }, modifier = Modifier.size(if (isMobile) 48.dp else 28.dp)) {
+                        Icon(Icons.Outlined.Settings, "Ayarlar", tint = AppColors.TextMuted, modifier = Modifier.size(if (isMobile) 24.dp else 18.dp))
                     }
                 }
             }
@@ -2273,20 +2414,20 @@ fun ServerDetailScreen(
                             else            -> Color.Transparent
                         }
                     )
-                    .clickable { showTextChannel = true }
-                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                    .clickable { showTextChannel = true; if (compact) mobilePane = MobilePane.Chat }
+                    .padding(horizontal = 8.dp, vertical = if (isMobile) 13.dp else 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Text(
                     text = "#",
-                    fontSize = 16.sp,
+                    fontSize = if (isMobile) 20.sp else 16.sp,
                     fontWeight = FontWeight.Bold,
                     color = if (showTextChannel) AppColors.TextPrimary else AppColors.TextMuted,
                 )
                 Text(
                     text = "genel",
-                    fontSize = 15.sp,
+                    fontSize = if (isMobile) 16.sp else 15.sp,
                     color = if (showTextChannel) AppColors.TextPrimary else AppColors.TextMuted,
                     fontWeight = if (showTextChannel) FontWeight.SemiBold else FontWeight.Normal,
                     modifier = Modifier.weight(1f),
@@ -2313,9 +2454,12 @@ fun ServerDetailScreen(
                 if (isOwner) {
                     Text(
                         "+",
-                        fontSize = 18.sp,
+                        fontSize = if (isMobile) 24.sp else 18.sp,
                         color = AppColors.TextMuted,
-                        modifier = Modifier.clickable { showCreateChannel = true }.padding(horizontal = 6.dp),
+                        modifier = Modifier.clickable { showCreateChannel = true }
+                            .then(if (isMobile) Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 40.dp) else Modifier)
+                            .padding(horizontal = 6.dp),
+                        textAlign = TextAlign.Center,
                     )
                 }
             }
@@ -2332,6 +2476,7 @@ fun ServerDetailScreen(
                     .weight(1f)
                     .fillMaxWidth()
                     .onSizeChanged { channelAreaHeightPx = it.height }
+                    .onLongPress("chArea", isMobile && isOwner) { showCreateChannel = true }
                     .pointerInput(isOwner) {
                         if (!isOwner) return@pointerInput
                         awaitPointerEventScope {
@@ -2365,8 +2510,13 @@ fun ServerDetailScreen(
                                 if (g == u.game) u else u.copy(game = g)
                             },
                             currentUid       = currentUser.uid,
-                            onClick          = { joinChannel(ch) },
+                            onClick          = {
+                                if (compact) { selectedChannelId = ch.id; mobilePane = MobilePane.Voice }
+                                joinChannel(ch)
+                            },
                             onUserRightClick = { u -> contextMenuUser = u; showVolumeSlider = false },
+                            onUserTap        = if (isMobile) { u -> if (u.uid != currentUser.uid) { contextMenuUser = u; showVolumeSlider = false } } else null,
+                            mobile           = isMobile,
                             speakingSet      = speakingSet,
                             liveUids         = liveUids,
                             onLiveClick      = { u -> openStreamFor(u) },
@@ -2374,7 +2524,7 @@ fun ServerDetailScreen(
                             onChannelRightClick = if (isOwner) {{ channelRowMenu = ch }} else null,
                             isDropTarget     = dragUser != null && dragTargetId == ch.id && dragFromChannel != ch.id,
                             onBounds         = { r -> channelBounds[ch.id] = r },
-                            canDragUser      = { u -> isOwner || u.uid == currentUser.uid },
+                            canDragUser      = { u -> !isMobile && (isOwner || u.uid == currentUser.uid) },
                             onUserDragStart  = { u, pos -> dragUser = u; dragFromChannel = ch.id; dragPos = pos },
                             onUserDrag       = { delta -> dragPos += delta },
                             onUserDragEnd    = {
@@ -2386,7 +2536,7 @@ fun ServerDetailScreen(
                         )
                         // Kanal sağ tık menüsü (sahip)
                         DropdownMenu(
-                            expanded         = channelRowMenu?.id == ch.id,
+                            expanded         = !isMobile && channelRowMenu?.id == ch.id,
                             onDismissRequest = { channelRowMenu = null },
                             containerColor   = Color(0xFF111214),
                         ) {
@@ -2416,7 +2566,7 @@ fun ServerDetailScreen(
                 }
             }
             DropdownMenu(
-                expanded         = channelAreaMenu,
+                expanded         = !isMobile && channelAreaMenu,
                 onDismissRequest = { channelAreaMenu = false },
                 offset           = channelAreaMenuAt,
                 containerColor   = Color(0xFF111214),
@@ -2428,8 +2578,8 @@ fun ServerDetailScreen(
             }
             }
 
-            // Voice connected bar
-            if (connectedChannel != null) {
+            // Voice connected bar (mobilde kabuktaki mini ses çubuğu bunun yerine geçer)
+            if (connectedChannel != null && !isMobile) {
                 HorizontalDivider(color = AppColors.Outline)
                 VoiceConnectedBar(
                     channelName  = connectedChannel.name,
@@ -2475,7 +2625,7 @@ fun ServerDetailScreen(
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             UserAvatar(
-                displayName = displayName, photoURL = currentUser.photoURL, size = 32,
+                displayName = displayName, photoURL = currentUser.photoURL, size = if (isMobile) 40 else 32,
                 modifier = Modifier.clickable { showProfileDialog = true },
             )
             Column(Modifier.weight(1f).clickable { showProfileDialog = true }) {
@@ -2495,8 +2645,9 @@ fun ServerDetailScreen(
                     tooltip = if (isMuted) "Mikrofonu Aç" else "Mikrofonu Kapat",
                     onClick = { isMuted = !isMuted },
                     tint = if (isMuted) AppColors.Danger else AppColors.TextMuted,
+                    size = if (isMobile) 48.dp else 32.dp,
                 )
-                AudioDeviceArrow(isInput = true)
+                if (!isMobile) AudioDeviceArrow(isInput = true)
             }
             Row(
                 modifier = Modifier.clip(RoundedCornerShape(8.dp))
@@ -2509,15 +2660,16 @@ fun ServerDetailScreen(
                     tooltip = if (isDeafened) "Kulaklığı Aç" else "Kulaklığı Kapat",
                     onClick = { isDeafened = !isDeafened },
                     tint = if (isDeafened) AppColors.Danger else AppColors.TextMuted,
+                    size = if (isMobile) 48.dp else 32.dp,
                 )
-                AudioDeviceArrow(isInput = false)
+                if (!isMobile) AudioDeviceArrow(isInput = false)
             }
         }
         }   // end sidebar Column
 
-        // Sidebar context menu (sidebar'da sağ tıklandığında)
+        // Sidebar context menu (sidebar'da sağ tıklandığında) — mobilde alt sayfa ekranın sonunda gösterilir
         val sidebarCtxUser = contextMenuUser
-        if (sidebarCtxUser != null) {
+        if (sidebarCtxUser != null && !isMobile) {
             UserContextMenu(
                 user          = sidebarCtxUser,
                 isOwner       = isOwner,
@@ -2560,16 +2712,17 @@ fun ServerDetailScreen(
             )
         }
         }   // end sidebar Box
+        }   // end if (sidebar görünür)
 
-        // ── Sidebar resize handle ─────────────────────────────────────────────
-        run {
+        // ── Sidebar resize handle (mobilde yok) ───────────────────────────────
+        if (!isMobile) run {
             var handleActive by remember { mutableStateOf(false) }
             Box(
                 Modifier
                     .width(6.dp)
                     .fillMaxHeight()
                     .background(AppColors.BgSidebar)
-                    .pointerHoverIcon(androidx.compose.ui.input.pointer.PointerIcon(java.awt.Cursor(java.awt.Cursor.E_RESIZE_CURSOR)))
+                    .pointerHoverIcon(com.furcord.platform.resizeHorizontalPointerIcon())
                     .pointerInput(Unit) {
                         detectHorizontalDragGestures(
                             onDragStart  = { handleActive = true },
@@ -2590,14 +2743,32 @@ fun ServerDetailScreen(
         }
 
         // ── Main content area ─────────────────────────────────────────────────
-        if (showTextChannel) {
+        if (!compact || mobilePane != MobilePane.Channels) {
+        if (showText) {
             // ── # genel metin kanalı ─────────────────────────────────────────
             Column(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxHeight()
-                    .background(AppColors.BgMain),
+                    .background(AppColors.BgMain)
+                    .then(if (isMobile) Modifier.windowInsetsPadding(WindowInsets.ime.union(WindowInsets.navigationBars)) else Modifier),
             ) {
+                if (compact) {
+                    MobileTopBar(
+                        title = "# genel", subtitle = serverName,
+                        onBack = { mobilePane = MobilePane.Channels },
+                        actions = {
+                            if (connectedChannelId != null) {
+                                IconButton(onClick = { selectedChannelId = connectedChannelId; showTextChannel = false; mobilePane = MobilePane.Voice }, modifier = Modifier.size(48.dp)) {
+                                    Icon(Icons.Outlined.Headset, "Ses ekranına dön", tint = AppColors.Online)
+                                }
+                            }
+                            IconButton(onClick = { showMembersSheet = true }, modifier = Modifier.size(48.dp)) {
+                                Icon(Icons.Default.Groups, "Üyeler", tint = AppColors.TextPrimary)
+                            }
+                        },
+                    )
+                } else
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -2645,6 +2816,7 @@ fun ServerDetailScreen(
                     onReact         = { m, e -> reactTo(m, e) },
                     onVote          = { m, i -> voteTo(m, i) },
                     onCreatePoll    = { showPollDialog = true },
+                    mobile          = isMobile,
                     modifier        = Modifier.fillMaxSize(),
                 )
                 if (dropHover) {
@@ -2668,8 +2840,22 @@ fun ServerDetailScreen(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxHeight()
-                    .background(AppColors.BgMain),
+                    .background(AppColors.BgMain)
+                    .then(if (isMobile) Modifier.navigationBarsPadding() else Modifier),
             ) {
+                if (compact) {
+                    MobileTopBar(
+                        title = viewChannel?.name ?: "Ses kanalı",
+                        subtitle = if (connectedChannelId != null && voiceTimerStr.isNotEmpty()) "Bağlı · $voiceTimerStr" else if (joiningChannelId != null) "Bağlanıyor…" else null,
+                        onBack = { mobilePane = MobilePane.Channels },
+                        actions = {
+                            MobileDevicePickerButton()
+                            IconButton(onClick = { showMembersSheet = true }, modifier = Modifier.size(48.dp)) {
+                                Icon(Icons.Default.Groups, "Üyeler", tint = AppColors.TextPrimary)
+                            }
+                        },
+                    )
+                } else
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -2688,6 +2874,15 @@ fun ServerDetailScreen(
                     )
                 }
                 HorizontalDivider(color = AppColors.Outline)
+                // Mobil: son ses hatası (VoiceEngine.lastError) görünür kalır
+                if (isMobile && voiceError.isNotBlank()) {
+                    Row(
+                        Modifier.fillMaxWidth().background(AppColors.Danger.copy(alpha = 0.18f)).padding(horizontal = 16.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("⚠ $voiceError", fontSize = 14.sp, color = AppColors.TextPrimary, modifier = Modifier.weight(1f))
+                    }
+                }
                 // ── Ekran paylaşımı görünümü (yayıncı ya da izleyici) ─────────
                 // showPiP=true ise inline görünüm gizlenir, PiPStreamWindow devralır
                 if (!showPiP && (isScreenSharing || isAttemptingReceive)) {
@@ -2715,7 +2910,7 @@ fun ServerDetailScreen(
                 val active = channelUsers[viewChannelId] ?: emptyList()
                 if (active.isEmpty()) {
                     Box(
-                        modifier = Modifier.fillMaxSize(),
+                        modifier = if (isMobile) Modifier.weight(1f).fillMaxWidth() else Modifier.fillMaxSize(),
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
@@ -2727,11 +2922,11 @@ fun ServerDetailScreen(
                     }
                 } else {
                     LazyVerticalGrid(
-                        columns = GridCells.Adaptive(minSize = 120.dp),
-                        contentPadding = PaddingValues(32.dp),
+                        columns = GridCells.Adaptive(minSize = if (isMobile) 140.dp else 120.dp),
+                        contentPadding = PaddingValues(if (isMobile) 16.dp else 32.dp),
                         horizontalArrangement = Arrangement.spacedBy(16.dp),
                         verticalArrangement = Arrangement.spacedBy(16.dp),
-                        modifier = Modifier.fillMaxSize(),
+                        modifier = if (isMobile) Modifier.weight(1f).fillMaxWidth() else Modifier.fillMaxSize(),
                     ) {
                         items(active) { u ->
                             val isSelf = u.uid == currentUser.uid
@@ -2739,7 +2934,12 @@ fun ServerDetailScreen(
                                 Column(
                                     horizontalAlignment = Alignment.CenterHorizontally,
                                     verticalArrangement = Arrangement.spacedBy(6.dp),
-                                    modifier = if (!isSelf) Modifier.pointerInput(u.uid) {
+                                    modifier = if (isMobile && !isSelf) Modifier
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .clickable { contextMenuUser = u; showVolumeSlider = false }
+                                        .onLongPress(u.uid) { contextMenuUser = u; showVolumeSlider = false }
+                                        .padding(8.dp)
+                                    else if (!isSelf) Modifier.pointerInput(u.uid) {
                                         awaitPointerEventScope {
                                             while (true) {
                                                 val event = awaitPointerEvent()
@@ -2838,11 +3038,7 @@ fun ServerDetailScreen(
                                                         .clip(RoundedCornerShape(6.dp))
                                                         .background(AppColors.Accent)
                                                         .pointerHoverIcon(androidx.compose.ui.input.pointer.PointerIcon.Hand)
-                                                        .clickable {
-                                                            ScreenShareManager.startReceiver()
-                                                            isAttemptingReceive = true
-                                                            showPiP = true
-                                                        }
+                                                        .clickable { openStreamFor(u) }
                                                         .padding(vertical = 6.dp),
                                                     contentAlignment = Alignment.Center,
                                                 ) {
@@ -2852,8 +3048,8 @@ fun ServerDetailScreen(
                                         }
                                     }
                                 }
-                                // Sağ tık bağlam menüsü (grid)
-                                if (!isSelf && contextMenuUser?.uid == u.uid) {
+                                // Sağ tık bağlam menüsü (grid) — mobilde alt sayfa kullanılır
+                                if (!isMobile && !isSelf && contextMenuUser?.uid == u.uid) {
                                     UserContextMenu(
                                         user          = u,
                                         isOwner       = isOwner,
@@ -2899,10 +3095,52 @@ fun ServerDetailScreen(
                         }
                     }
                 }
+                // Mobil ses ekranı kontrolleri (mini çubuk bu ekranda gizli): mikrofon, kulaklık, yayın, ayrıl / katıl
+                if (isMobile) {
+                    HorizontalDivider(color = AppColors.Outline)
+                    if (connectedChannelId == null) {
+                        Box(Modifier.fillMaxWidth().padding(16.dp), contentAlignment = Alignment.Center) {
+                            Button(
+                                onClick = { viewChannel?.let { joinChannel(it) } },
+                                enabled = viewChannel != null && joiningChannelId == null,
+                                shape = RoundedCornerShape(24.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = AppColors.Online),
+                                modifier = Modifier.fillMaxWidth().height(52.dp),
+                            ) { Text(if (joiningChannelId != null) "Bağlanıyor…" else "Kanala Katıl", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = Color.White) }
+                        }
+                    } else {
+                        Row(
+                            Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 12.dp),
+                            horizontalArrangement = Arrangement.SpaceEvenly,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            MobileRoundButton(
+                                icon = if (isMuted) Icons.Outlined.MicOff else Icons.Outlined.Mic,
+                                label = if (isMuted) "Sessiz" else "Mikrofon",
+                                active = isMuted, activeColor = AppColors.Danger,
+                            ) { isMuted = !isMuted }
+                            MobileRoundButton(
+                                icon = if (isDeafened) Icons.Outlined.HeadsetOff else Icons.Outlined.Headset,
+                                label = if (isDeafened) "Sağır" else "Kulaklık",
+                                active = isDeafened, activeColor = AppColors.Danger,
+                            ) { isDeafened = !isDeafened }
+                            MobileRoundButton(
+                                icon = if (isScreenSharing) Icons.Outlined.StopScreenShare else Icons.Outlined.ScreenShare,
+                                label = if (isScreenSharing) "Yayını durdur" else "Yayın",
+                                active = isScreenSharing, activeColor = AppColors.Accent,
+                            ) { if (isScreenSharing) { ScreenShareManager.stop(); isScreenSharing = false } else showSharePicker = true }
+                            MobileRoundButton(
+                                icon = Icons.Filled.CallEnd, label = "Ayrıl",
+                                active = true, activeColor = AppColors.Danger,
+                            ) { leaveChannel(); mobilePane = MobilePane.Channels }
+                        }
+                    }
+                }
             }
         }
-        // ── Sağ panel: sunucuya kayıtlı üyeler (her iki görünümde) ──────────
-        MemberPanel(
+        }   // end if (ana içerik görünür)
+        // ── Sağ panel: sunucuya kayıtlı üyeler (her iki görünümde; telefonda alt sayfa) ──────────
+        if (!compact) MemberPanel(
             members     = members,
             online      = presenceUsers,
             currentUid  = currentUser.uid,
@@ -2926,6 +3164,87 @@ fun ServerDetailScreen(
             onRequestStream = { u -> requestStream(u, u.game) },
         )
     }   // end Row
+
+    // ── Mobil alt sayfalar: kullanıcı eylemleri, üye listesi, kanal menüsü ─────────
+    if (isMobile) {
+        val ctxUser = contextMenuUser
+        if (ctxUser != null) {
+            UserActionSheet(
+                user          = ctxUser,
+                isOwner       = isOwner,
+                isLive        = ctxUser.uid in liveUids,
+                inVoice       = connectedChannelId != null,
+                volume        = peerVolumes[ctxUser.uid] ?: AppPrefs.getPeerVolume(ctxUser.uid),
+                onVolumeChange = { vol ->
+                    peerVolumes[ctxUser.uid] = vol
+                    VoiceEngine.setPeerVolume(ctxUser.uid, vol)
+                },
+                onVolumeChangeFinished = { AppPrefs.setPeerVolume(ctxUser.uid, peerVolumes[ctxUser.uid] ?: 1f) },
+                onDismiss     = { contextMenuUser = null },
+                onMessage     = { contextMenuUser = null; onOpenDm?.invoke(ctxUser.uid, ctxUser.username) },
+                onAddFriend   = {
+                    contextMenuUser = null
+                    scope.launch {
+                        runCatching {
+                            FirestoreClient.sendFriendRequest(
+                                toUid     = ctxUser.uid,
+                                fromUid   = currentUser.uid,
+                                fromName  = currentUser.displayName.ifEmpty { currentUser.email },
+                                furcordId = currentUser.furcordId,
+                                idToken   = currentUser.idToken,
+                            )
+                        }
+                    }
+                },
+                onRequestStream = presenceUsers.firstOrNull { it.uid == ctxUser.uid }?.game?.takeIf { it.isNotBlank() }?.let { g ->
+                    { contextMenuUser = null; requestStream(ctxUser, g) }
+                },
+                onKick = if (isOwner && ctxUser.uid != creatorUid) {{ contextMenuUser = null; memberToKick = ctxUser }} else null,
+                onWatchStream = if (ctxUser.uid in liveUids) {{
+                    contextMenuUser = null
+                    openStreamFor(ctxUser)
+                }} else null,
+            )
+        }
+        if (showMembersSheet) {
+            MobileSheet(onDismiss = { showMembersSheet = false }) {
+                Text("Üyeler", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = AppColors.TextPrimary,
+                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp))
+                MemberPanel(
+                    members     = members,
+                    online      = presenceUsers,
+                    currentUid  = currentUser.uid,
+                    creatorUid  = creatorUid,
+                    isOwner     = isOwner,
+                    onMessage   = { u -> showMembersSheet = false; onOpenDm?.invoke(u.uid, u.username) },
+                    onAddFriend = { u ->
+                        scope.launch {
+                            runCatching {
+                                FirestoreClient.sendFriendRequest(
+                                    toUid = u.uid, fromUid = currentUser.uid, fromName = displayNickname,
+                                    furcordId = currentUser.furcordId, idToken = currentUser.idToken,
+                                )
+                            }
+                        }
+                    },
+                    onKick      = { u -> showMembersSheet = false; memberToKick = u },
+                    onRequestStream = { u -> requestStream(u, u.game) },
+                    modifier    = Modifier.fillMaxWidth().heightIn(max = 520.dp).padding(horizontal = 12.dp),
+                )
+            }
+        }
+        val rowMenu = channelRowMenu
+        if (rowMenu != null) {
+            ActionSheet(
+                onDismiss = { channelRowMenu = null },
+                title = "🔈 ${rowMenu.name}",
+                actions = buildList {
+                    add(SheetAction("Ses Kanalı Oluştur", Icons.Default.Add) { showCreateChannel = true })
+                    if (!isDefaultChannel(rowMenu)) add(SheetAction("Kanalı Sil", Icons.Outlined.Delete, danger = true) { channelToDelete = rowMenu })
+                },
+            )
+        }
+    }
 
     // Sürüklenen kullanıcının imleci takip eden hayaleti
     dragUser?.let { du ->
@@ -2970,14 +3289,23 @@ private fun ChatPanel(
     onVote: (ChatMessage, Int) -> Unit = { _, _ -> },
     onCreatePoll: () -> Unit = {},
     typingNames: List<String> = emptyList(),
+    mobile: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     var showAttach by remember { mutableStateOf(false) }
+    // Klavye açılınca son mesaj görünür kalsın
+    if (mobile) {
+        val imeOpen = WindowInsets.ime.getBottom(androidx.compose.ui.platform.LocalDensity.current) > 0
+        LaunchedEffect(imeOpen) {
+            if (imeOpen && messages.isNotEmpty()) listState.scrollToItem(messages.lastIndex)
+        }
+    }
     Column(modifier = modifier) {
         // Message list
+        Box(Modifier.weight(1f).fillMaxWidth()) {
         LazyColumn(
             state   = listState,
-            modifier = Modifier.weight(1f),
+            modifier = Modifier.fillMaxSize(),
             verticalArrangement = Arrangement.spacedBy(0.dp),
             contentPadding = PaddingValues(vertical = 8.dp),
         ) {
@@ -3008,8 +3336,7 @@ private fun ChatPanel(
                     isGrouped = isGrouped,
                     onReply   = { onReply(it) },
                     onCopy    = { m ->
-                        val cb = java.awt.Toolkit.getDefaultToolkit().systemClipboard
-                        cb.setContents(java.awt.datatransfer.StringSelection(m.text), null)
+                        com.furcord.platform.copyToClipboard(m.text)
                     },
                     idToken    = currentUser.idToken,
                     onDownload = { m -> com.furcord.download.DownloadManager.downloadAttachment(m.imageUrl, currentUser.idToken) },
@@ -3019,6 +3346,20 @@ private fun ChatPanel(
                     onVote     = onVote,
                 )
             }
+        }
+        // Mobil: en alta kaydır düğmesi
+        if (mobile) {
+            val canScrollDown by remember { derivedStateOf { listState.canScrollForward } }
+            val fabScope = rememberCoroutineScope()
+            if (canScrollDown && messages.isNotEmpty()) {
+                SmallFloatingActionButton(
+                    onClick = { fabScope.launch { listState.animateScrollToItem(messages.lastIndex) } },
+                    modifier = Modifier.align(Alignment.BottomEnd).padding(12.dp),
+                    containerColor = AppColors.BgElevated,
+                    contentColor = AppColors.TextPrimary,
+                ) { Icon(androidx.compose.material.icons.Icons.Default.KeyboardArrowDown, "En alta kaydır") }
+            }
+        }
         }
 
 
@@ -3075,8 +3416,11 @@ private fun ChatPanel(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(AppColors.BgMain)
-                .padding(start = 20.dp, end = 20.dp, bottom = 16.dp, top = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
+                .padding(
+                    start = if (mobile) 8.dp else 20.dp, end = if (mobile) 8.dp else 20.dp,
+                    bottom = if (mobile) 8.dp else 16.dp, top = 8.dp,
+                ),
+            verticalAlignment = Alignment.Bottom,
         ) {
             // Pill-shaped input container
             Row(
@@ -3092,21 +3436,29 @@ private fun ChatPanel(
                     IconButton(
                         onClick  = { showAttach = true },
                         enabled  = !sendingImage,
-                        modifier = Modifier.size(36.dp),
+                        modifier = Modifier.size(if (mobile) 48.dp else 36.dp),
                     ) {
                         if (sendingImage) {
                             CircularProgressIndicator(Modifier.size(14.dp), color = AppColors.Accent, strokeWidth = 2.dp)
                         } else {
                             Box(
-                                Modifier.size(24.dp).clip(androidx.compose.foundation.shape.CircleShape)
+                                Modifier.size(if (mobile) 32.dp else 24.dp).clip(androidx.compose.foundation.shape.CircleShape)
                                     .background(AppColors.BgElevated),
                                 contentAlignment = Alignment.Center,
                             ) {
-                                Icon(Icons.Default.Add, "Ekle", tint = AppColors.TextMuted, modifier = Modifier.size(16.dp))
+                                Icon(Icons.Default.Add, "Ekle", tint = AppColors.TextMuted, modifier = Modifier.size(if (mobile) 20.dp else 16.dp))
                             }
                         }
                     }
-                    AttachMenu(showAttach, { showAttach = false }, onUpload = onSendImage, onPoll = onCreatePoll)
+                    if (mobile) {
+                        if (showAttach) ActionSheet(
+                            onDismiss = { showAttach = false },
+                            actions = listOf(
+                                SheetAction("Görsel / dosya yükle", Icons.Outlined.Image) { onSendImage() },
+                                SheetAction("Anket oluştur", Icons.Outlined.Poll) { onCreatePoll() },
+                            ),
+                        )
+                    } else AttachMenu(showAttach, { showAttach = false }, onUpload = onSendImage, onPoll = onCreatePoll)
                 }
 
                 BasicTextField(
@@ -3126,7 +3478,7 @@ private fun ChatPanel(
                     maxLines      = 4,
                     textStyle     = androidx.compose.ui.text.TextStyle(
                         color    = AppColors.TextPrimary,
-                        fontSize = 14.sp,
+                        fontSize = if (mobile) 16.sp else 14.sp,
                     ),
                     cursorBrush = androidx.compose.ui.graphics.SolidColor(AppColors.Accent),
                     decorationBox = { inner ->
@@ -3134,7 +3486,7 @@ private fun ChatPanel(
                             if (messageText.isEmpty()) {
                                 Text(
                                     text     = "#genel kanalına mesaj gönder",
-                                    fontSize = 14.sp,
+                                    fontSize = if (mobile) 16.sp else 14.sp,
                                     color    = AppColors.TextSubtle,
                                 )
                             }
@@ -3148,7 +3500,7 @@ private fun ChatPanel(
                     onClick  = onSend,
                     enabled  = messageText.isNotBlank(),
                     modifier = Modifier
-                        .size(32.dp)
+                        .size(if (mobile) 44.dp else 32.dp)
                         .clip(CircleShape)
                         .background(
                             if (messageText.isNotBlank()) AppColors.Accent
@@ -3158,7 +3510,7 @@ private fun ChatPanel(
                     Icon(
                         Icons.AutoMirrored.Rounded.Send, "Gönder",
                         tint = if (messageText.isNotBlank()) Color.White else AppColors.TextMuted,
-                        modifier = Modifier.size(16.dp),
+                        modifier = Modifier.size(if (mobile) 22.dp else 16.dp),
                     )
                 }
             }
@@ -3180,6 +3532,9 @@ private fun MemberPanel(
     onAddFriend: (ActiveUser) -> Unit,
     onKick: (ActiveUser) -> Unit,
     onRequestStream: (ActiveUser) -> Unit = {},
+    modifier: Modifier = Modifier.width(240.dp).fillMaxHeight()
+        .background(AppColors.BgSidebar)
+        .padding(top = 16.dp, start = 12.dp, end = 12.dp),
 ) {
     val onlineIds = remember(online) { online.map { it.uid }.toSet() }
     val gameByUid = remember(online) { online.associate { it.uid to it.game } }
@@ -3190,11 +3545,7 @@ private fun MemberPanel(
     val onlineList  = remember(all, onlineIds) { all.filter { it.uid in onlineIds }.sortedBy { it.username.lowercase() } }
     val offlineList = remember(all, onlineIds) { all.filter { it.uid !in onlineIds }.sortedBy { it.username.lowercase() } }
 
-    Column(
-        Modifier.width(240.dp).fillMaxHeight()
-            .background(AppColors.BgSidebar)
-            .padding(top = 16.dp, start = 12.dp, end = 12.dp)
-    ) {
+    Column(modifier) {
         LazyColumn(verticalArrangement = Arrangement.spacedBy(2.dp)) {
             item(key = "hdr_on") { MemberHeader("ÇEVRİMİÇİ — ${onlineList.size}") }
             items(onlineList, key = { "on_" + it.uid }) { u ->
@@ -3238,6 +3589,20 @@ private fun MemberRow(
     val hovered by interaction.collectIsHoveredAsState()
     var menuOpen by remember { mutableStateOf(false) }
     var menuAt   by remember { mutableStateOf(androidx.compose.ui.unit.DpOffset.Zero) }
+    val mobile = LocalIsMobile.current
+
+    if (mobile && menuOpen) {
+        ActionSheet(
+            onDismiss = { menuOpen = false },
+            title = u.username,
+            actions = buildList {
+                add(SheetAction("Mesaj Gönder", Icons.Outlined.Chat) { onMessage(u) })
+                add(SheetAction("Arkadaş Ekle", Icons.Outlined.PersonAddAlt1) { onAddFriend(u) })
+                if (isOnline && u.game.isNotBlank()) add(SheetAction("Yayın İste", Icons.Outlined.Tv) { onRequestStream(u) })
+                if (viewerIsOwner && !isCreator) add(SheetAction("Kullanıcıyı At", Icons.Outlined.Gavel, danger = true) { onKick(u) })
+            },
+        )
+    }
 
     Box {
         Row(
@@ -3245,6 +3610,8 @@ private fun MemberRow(
                 .clip(RoundedCornerShape(Radius.Small))
                 .hoverable(interaction)
                 .background(if (hovered || menuOpen) AppColors.BgElevated else Color.Transparent)
+                .then(if (mobile && !isSelf) Modifier.clickable { menuOpen = true } else Modifier)
+                .then(if (mobile) Modifier.heightIn(min = 52.dp) else Modifier)
                 .then(
                     if (!isSelf) Modifier.pointerInput(u.uid) {
                         awaitPointerEventScope {
@@ -3277,7 +3644,7 @@ private fun MemberRow(
             }
             Text(
                 if (isSelf) "${u.username} (sen)" else u.username,
-                fontSize = 13.sp,
+                fontSize = if (mobile) 15.sp else 13.sp,
                 color = if (isSelf) AppColors.Online else AppColors.TextSecondary,
                 maxLines = 1, overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f, fill = false),
@@ -3286,7 +3653,7 @@ private fun MemberRow(
             if (isCreator) Text("👑", fontSize = 12.sp)
         }
         DropdownMenu(
-            expanded         = menuOpen,
+            expanded         = menuOpen && !mobile,
             onDismissRequest = { menuOpen = false },
             offset           = menuAt,
             containerColor   = Color(0xFF111214),
@@ -3395,5 +3762,146 @@ private fun AudioDeviceArrow(isInput: Boolean) {
                 )
             }
         }
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Mobil yardımcılar: kullanıcı eylem sayfası, cihaz seçici sayfası, yuvarlak ses düğmesi
+// ─────────────────────────────────────────────────────────────────────────────
+
+/** Ses kanalındaki / üye listesindeki bir kullanıcıya uzun basma/dokunma → alt sayfa (sağ tık menüsünün karşılığı). */
+@Composable
+private fun UserActionSheet(
+    user: ActiveUser,
+    isOwner: Boolean,
+    isLive: Boolean,
+    inVoice: Boolean,
+    volume: Float,
+    onVolumeChange: (Float) -> Unit,
+    onVolumeChangeFinished: () -> Unit,
+    onDismiss: () -> Unit,
+    onMessage: () -> Unit,
+    onAddFriend: () -> Unit,
+    onKick: (() -> Unit)?,
+    onWatchStream: (() -> Unit)?,
+    onRequestStream: (() -> Unit)?,
+) {
+    ActionSheet(
+        onDismiss = onDismiss,
+        header = {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(14.dp),
+            ) {
+                UserAvatar(displayName = user.username, photoURL = user.photoURL, size = 48)
+                Column(Modifier.weight(1f)) {
+                    Text(user.username, fontSize = 18.sp, fontWeight = FontWeight.Bold, color = AppColors.TextPrimary,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    if (user.game.isNotBlank()) Text("🎮 ${user.game}", fontSize = 13.sp, color = AppColors.TextMuted,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
+            if (inVoice) {
+                // Kişi başı ses seviyesi (0–200%)
+                Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 4.dp)) {
+                    Text("🔊 Ses seviyesi: ${(volume * 100).toInt()}%", fontSize = 15.sp, color = AppColors.TextSecondary)
+                    Slider(
+                        value = volume,
+                        onValueChange = { v -> onVolumeChange(if (kotlin.math.abs(v - 1f) < 0.04f) 1f else v) },
+                        onValueChangeFinished = onVolumeChangeFinished,
+                        valueRange = 0f..2f,
+                        colors = SliderDefaults.colors(
+                            thumbColor = AppColors.Accent, activeTrackColor = AppColors.Accent,
+                            inactiveTrackColor = Color(0xFF4E5058),
+                        ),
+                    )
+                }
+            }
+        },
+        actions = buildList {
+            if (onWatchStream != null) add(SheetAction("Yayını İzle", Icons.Outlined.Tv) { onWatchStream() })
+            add(SheetAction("Mesaj Gönder", Icons.Outlined.Chat) { onMessage() })
+            add(SheetAction("Arkadaş Ekle", Icons.Outlined.PersonAddAlt1) { onAddFriend() })
+            if (onRequestStream != null) add(SheetAction("Yayın İste", Icons.Outlined.Tv) { onRequestStream() })
+            if (onKick != null) add(SheetAction("Sunucudan At", Icons.Outlined.Gavel, danger = true) { onKick() })
+        },
+    )
+}
+
+/** Ses ekranı üst çubuğundaki "cihazlar" düğmesi → giriş/çıkış aygıtı seçimi alt sayfası. */
+@Composable
+private fun MobileDevicePickerButton() {
+    var open by remember { mutableStateOf(false) }
+    IconButton(onClick = { open = true }, modifier = Modifier.size(48.dp)) {
+        Icon(Icons.Default.HeadsetFilled, "Ses cihazları", tint = AppColors.TextPrimary)
+    }
+    if (open) MobileDeviceSheet { open = false }
+}
+
+@Composable
+private fun MobileDeviceSheet(onDismiss: () -> Unit) {
+    val scope = rememberCoroutineScope()
+    var inputs by remember { mutableStateOf(emptyList<String>()) }
+    var outputs by remember { mutableStateOf(emptyList<String>()) }
+    var selIn by remember { mutableStateOf(AppPrefs.micDevice) }
+    var selOut by remember { mutableStateOf(AppPrefs.speakerDevice) }
+    LaunchedEffect(Unit) {
+        withContext(Dispatchers.IO) {
+            inputs = runCatching { AudioDevices.inputs() }.getOrDefault(emptyList())
+            outputs = runCatching { AudioDevices.outputs() }.getOrDefault(emptyList())
+        }
+    }
+    MobileSheet(onDismiss) {
+        Column(Modifier.heightIn(max = 560.dp).verticalScroll(androidx.compose.foundation.rememberScrollState())) {
+            @Composable fun section(title: String, list: List<String>, selected: String, pick: (String) -> Unit) {
+                Text(title, fontSize = 13.sp, fontWeight = FontWeight.Bold, color = AppColors.TextMuted, letterSpacing = 0.6.sp,
+                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp))
+                (listOf("") + list).forEach { name ->
+                    val isSel = name == selected || (selected.isNotBlank() && name.isNotBlank() &&
+                        (name.startsWith(selected) || selected.startsWith(name)))
+                    Row(
+                        Modifier.fillMaxWidth().heightIn(min = 52.dp).clickable { pick(name) }.padding(horizontal = 20.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            if (name.isEmpty()) "Varsayılan (Sistem)" else name, fontSize = 16.sp,
+                            color = if (isSel) AppColors.Accent else AppColors.TextPrimary,
+                            fontWeight = if (isSel) FontWeight.SemiBold else FontWeight.Normal,
+                            modifier = Modifier.weight(1f), maxLines = 2, overflow = TextOverflow.Ellipsis,
+                        )
+                        if (isSel) Text("✓", fontSize = 18.sp, color = AppColors.Accent)
+                    }
+                }
+            }
+            section("GİRİŞ AYGITI (MİKROFON)", inputs, selIn) { n ->
+                selIn = n
+                scope.launch(Dispatchers.IO) { VoiceEngine.switchInput(n) }
+            }
+            section("ÇIKIŞ AYGITI (HOPARLÖR / KULAKLIK)", outputs, selOut) { n ->
+                selOut = n
+                scope.launch(Dispatchers.IO) { VoiceEngine.switchOutput(n) }
+            }
+        }
+    }
+}
+
+/** Ses ekranındaki büyük yuvarlak eylem düğmesi (etiketli, 56dp). */
+@Composable
+private fun MobileRoundButton(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    label: String,
+    active: Boolean,
+    activeColor: Color,
+    onClick: () -> Unit,
+) {
+    Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Box(
+            Modifier.size(56.dp).clip(CircleShape)
+                .background(if (active) activeColor else AppColors.BgElevated)
+                .clickable(onClick = onClick),
+            contentAlignment = Alignment.Center,
+        ) { Icon(icon, label, tint = Color.White, modifier = Modifier.size(26.dp)) }
+        Text(label, fontSize = 12.sp, color = AppColors.TextMuted, maxLines = 1)
     }
 }

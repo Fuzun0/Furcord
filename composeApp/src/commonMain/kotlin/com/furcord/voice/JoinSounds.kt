@@ -14,8 +14,9 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
-import javax.sound.sampled.AudioFormat
-import javax.sound.sampled.AudioSystem
+import com.furcord.platform.appDataDir
+import com.furcord.platform.decodeAudioFileMono
+import com.furcord.platform.validateJoinWav
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -36,7 +37,7 @@ object JoinSounds {
 
     class Prepared(val wav: ByteArray, val seconds: Float, val truncated: Boolean)
 
-    private val cacheDir: File get() = File(System.getProperty("user.home"), ".furcord/joinsounds").also { it.mkdirs() }
+    private val cacheDir: File get() = File(appDataDir(), ".furcord/joinsounds").also { it.mkdirs() }
     private val idRegex = Regex("^js_[A-Za-z0-9_\\-]{1,8}_[0-9a-f]{12}_\\d{1,7}$")
     private val failed = ConcurrentHashMap<String, Long>()
     private val fetchLock = Mutex()
@@ -49,7 +50,7 @@ object JoinSounds {
         runCatching {
             if (!src.isFile) error("Dosya bulunamadı")
             if (src.length() > MAX_SOURCE_BYTES) error("Dosya çok büyük (en çok 50 MB)")
-            var samples = runCatching { decode(src) }.getOrNull()
+            var samples = runCatching { decodeAudioFileMono(src, RATE) }.getOrNull()
             if (samples == null) {
                 // WAV/AIFF/AU dışındaki biçimler (mp3, ogg, m4a, flac…) ffmpeg ister
                 val err = DownloadManager.ensureFfmpeg(onStatus)
@@ -63,7 +64,7 @@ object JoinSounds {
                     ).redirectErrorStream(true).start()
                     p.inputStream.use { it.readBytes() }
                     if (p.waitFor() != 0) error("Ses dosyası okunamadı")
-                    samples = decode(tmp)
+                    samples = decodeAudioFileMono(tmp, RATE)
                 } finally { tmp.delete() }
             }
             val s = samples ?: error("Ses dosyası okunamadı")
@@ -72,39 +73,6 @@ object JoinSounds {
             val out = s.copyOf(minOf(s.size, MAX_SAMPLES))
             postProcess(out)
             Prepared(toWav(out), out.size.toFloat() / RATE, truncated)
-        }
-    }
-
-    /** Kaynağı en çok ~3.5 sn okuyup mono 22050 Hz örneklere çevirir (javax.sound: WAV/AIFF/AU). */
-    private fun decode(file: File): ShortArray {
-        val raw = AudioSystem.getAudioInputStream(file)
-        raw.use {
-            val sf = raw.format
-            val ch = sf.channels.coerceAtLeast(1)
-            val srcRate = sf.sampleRate.takeIf { it > 0 } ?: RATE.toFloat()
-            val pcmFmt = AudioFormat(srcRate, 16, ch, true, false)
-            val pcm = AudioSystem.getAudioInputStream(pcmFmt, raw)
-            val maxFrames = (srcRate * 3.5).toInt()
-            val bytes = pcm.readNBytes(maxFrames * ch * 2)
-            val frames = bytes.size / (ch * 2)
-            val bb = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
-            val mono = FloatArray(frames)
-            for (i in 0 until frames) {
-                var sum = 0f
-                for (c in 0 until ch) sum += bb.getShort((i * ch + c) * 2)
-                mono[i] = sum / ch
-            }
-            val outLen = (frames.toLong() * RATE / srcRate).toInt()
-            val out = ShortArray(outLen)
-            val step = srcRate / RATE
-            for (i in 0 until outLen) {
-                val pos = i * step
-                val i0 = pos.toInt().coerceAtMost(frames - 1)
-                val i1 = (i0 + 1).coerceAtMost(frames - 1)
-                val fr = pos - i0
-                out[i] = (mono[i0] * (1 - fr) + mono[i1] * fr).roundToInt().coerceIn(-32768, 32767).toShort()
-            }
-            return out
         }
     }
 
@@ -191,11 +159,7 @@ object JoinSounds {
     private fun validWav(b: ByteArray): Boolean {
         if (b.size < 44 || b.size > MAX_WAV_BYTES) return false
         if (String(b, 0, 4) != "RIFF" || String(b, 8, 4) != "WAVE") return false
-        return runCatching {
-            AudioSystem.getAudioInputStream(java.io.ByteArrayInputStream(b)).use {
-                it.frameLength in 1..(RATE * 3.2).toLong() && it.format.sampleRate <= 48000f
-            }
-        }.getOrDefault(false)
+        return validateJoinWav(b, 3.2, 48000f)
     }
 
     private fun trimCache() {

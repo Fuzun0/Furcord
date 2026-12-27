@@ -1,51 +1,46 @@
 package com.furcord.update
 
 import com.furcord.auth.AppVersionInfo
+import com.furcord.platform.PlatformConfig
+import com.furcord.platform.PlatformHttp
+import com.furcord.platform.appDataDir
+import com.furcord.platform.isDesktopPlatform
+import com.furcord.platform.openUrlInBrowser
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import java.awt.Desktop
 import java.io.File
-import java.net.URI
-import java.net.http.HttpClient
-import java.net.http.HttpRequest
-import java.net.http.HttpResponse
-import java.time.Duration
 import java.util.concurrent.TimeUnit
 
+/**
+ * Bulut güncelleme yöneticisi (GitHub Releases):
+ *  • Masaüstü: en son `.msi` paketini indirir, bağımsız güncelleyici betiğiyle sessizce kurup anında yeniden açar.
+ *  • Android : en son `.apk` paketini indirir, sistem paket yükleyicisini açarak günceller.
+ */
 object UpdateManager {
 
-    /** Şu an çalışan sürüm. jpackage tarafından sistem property olarak set edilir. */
+    /** Şu an çalışan sürüm. jpackage tarafından sistem property olarak set edilir (Android: BuildConfig.VERSION_NAME). */
     val currentVersion: String
-        get() = System.getProperty("jpackage.app-version") ?: "1.0.0"
-
-    private val publicHttpClient = HttpClient.newBuilder()
-        .followRedirects(HttpClient.Redirect.ALWAYS)
-        .connectTimeout(Duration.ofSeconds(10))
-        .build()
+        get() = System.getProperty("jpackage.app-version") ?: PlatformConfig.get("app.version") ?: "1.0.0"
 
     /**
-     * GitHub Releases API'sinden en son sürüm bilgisini getirir.
+     * GitHub Releases API'sinden en son sürüm bilgisini getirir (masaüstünde .msi, mobilde .apk arar).
      * Kimlik doğrulaması gerektirmez — uygulama ilk açıldığında çalışır.
      */
     suspend fun checkPublicVersion(): AppVersionInfo? = withContext(Dispatchers.IO) {
         try {
-            val req = HttpRequest.newBuilder()
-                .uri(URI.create("https://api.github.com/repos/Fuzun0/Furcord/releases/latest"))
-                .header("Accept", "application/vnd.github+json")
-                .header("User-Agent", "Furcord-Desktop/$currentVersion")
-                .GET()
-                .timeout(Duration.ofSeconds(10))
-                .build()
-            val resp = publicHttpClient.send(req, HttpResponse.BodyHandlers.ofString(Charsets.UTF_8))
-            if (resp.statusCode() !in 200..299) return@withContext null
-            val body = resp.body()
-            // tag_name: "v1.0.35" → "1.0.35"
+            val ua = if (isDesktopPlatform) "Furcord-Desktop/$currentVersion" else "Furcord-Android/$currentVersion"
+            val resp = PlatformHttp.send(
+                "GET", "https://api.github.com/repos/Fuzun0/Furcord/releases/latest",
+                mapOf("Accept" to "application/vnd.github+json", "User-Agent" to ua),
+                connectTimeoutSec = 10, timeoutSec = 10, followRedirects = true,
+            )
+            if (resp.statusCode !in 200..299) { resp.close(); return@withContext null }
+            val body = resp.text()
             val tag = Regex(""""tag_name"\s*:\s*"v?([^"]+)"""").find(body)
                 ?.groupValues?.get(1) ?: return@withContext null
-            // İlk .msi asset'in download URL'si
-            val dlUrl = Regex(""""browser_download_url"\s*:\s*"([^"]+\.msi)"""").find(body)
+            val ext = if (isDesktopPlatform) "msi" else "apk"
+            val dlUrl = Regex(""""browser_download_url"\s*:\s*"([^"]+\.$ext)"""").find(body)
                 ?.groupValues?.get(1) ?: return@withContext null
-            // GitHub release body → patch notes (her satır bir madde)
             val releaseBody = Regex(""""body"\s*:\s*"((?:[^"\\]|\\.)*)"""").find(body)
                 ?.groupValues?.get(1)
                 ?.replace("\\r\\n", "\n")?.replace("\\n", "\n")?.replace("\\\"", "\"")
@@ -54,28 +49,21 @@ object UpdateManager {
         } catch (_: Exception) { null }
     }
 
-    /**
-     * Kullanıcının varsayılan tarayıcısında indirme sayfasını açar.
-     */
+    /** Kullanıcının varsayılan tarayıcısında indirme sayfasını açar. */
     fun openDownloadPage(url: String) {
-        try {
-            if (Desktop.isDesktopSupported() && Desktop.getDesktop().isSupported(Desktop.Action.BROWSE)) {
-                Desktop.getDesktop().browse(URI.create(url))
-            }
-        } catch (_: Exception) {}
+        openUrlInBrowser(url)
     }
 
-    private fun resolveAppExecutablePath(): String {
+    private fun resolveAppExecutableCandidates(): List<String> {
+        val list = mutableListOf<String>()
         val jpackagePath = System.getProperty("jpackage.app-path")
-        if (!jpackagePath.isNullOrBlank()) return jpackagePath
-
+        if (!jpackagePath.isNullOrBlank()) list += jpackagePath
         val local = System.getenv("LOCALAPPDATA").orEmpty()
-        val candidates = listOf(
-            File(local, "Furcord\\Furcord.exe"),
-            File(local, "Programs\\Furcord\\Furcord.exe"),
-        )
-        return candidates.firstOrNull { it.exists() }?.absolutePath
-            ?: candidates.first().absolutePath
+        if (local.isNotBlank()) {
+            list += File(local, "Furcord\\Furcord.exe").absolutePath
+            list += File(local, "Programs\\Furcord\\Furcord.exe").absolutePath
+        }
+        return list.distinct()
     }
 
     /**
@@ -96,32 +84,34 @@ object UpdateManager {
     }
 
     /**
-     * Güncelleme dosyasını %TEMP% klasörüne indirir.
-     * onProgress: 0f..1f arası indirme ilerlemesi (Content-Length bilinmiyorsa -1f)
-     * Başarısızsa null döner.
+     * Güncelleme dosyasını indirir (masaüstünde %TEMP%, Android'de FileProvider uyumlu appDataDir/updates).
+     * onProgress: 0f..1f arası indirme ilerlemesi. Başarısızsa null döner.
      */
     suspend fun downloadInstaller(
         downloadUrl: String,
         onProgress: (Float) -> Unit,
     ): File? = withContext(Dispatchers.IO) {
         try {
-            val ext = if (downloadUrl.endsWith(".msi", ignoreCase = true)) ".msi" else ".exe"
-            val destFile = File(System.getProperty("java.io.tmpdir"), "Furcord-update$ext")
-            val client = HttpClient.newBuilder()
-                .followRedirects(HttpClient.Redirect.ALWAYS)
-                .connectTimeout(Duration.ofSeconds(30))
-                .build()
-            val req = HttpRequest.newBuilder()
-                .uri(URI.create(downloadUrl))
-                .GET()
-                .timeout(Duration.ofSeconds(120))
-                .build()
-            val resp = client.send(req, HttpResponse.BodyHandlers.ofInputStream())
-            if (resp.statusCode() !in 200..299) return@withContext null
-            val contentLength = resp.headers().firstValueAsLong("Content-Length").orElse(-1L)
-            resp.body().use { input ->
-                destFile.outputStream().use { output ->
-                    val buffer = ByteArray(8192)
+            val ext = when {
+                downloadUrl.endsWith(".apk", ignoreCase = true) -> ".apk"
+                downloadUrl.endsWith(".msi", ignoreCase = true) -> ".msi"
+                else -> ".exe"
+            }
+            val destFile = if (isDesktopPlatform) {
+                File(System.getProperty("java.io.tmpdir"), "Furcord-update$ext")
+            } else {
+                val dir = File(appDataDir(), "updates").apply { mkdirs() }
+                File(dir, "Furcord-update$ext")
+            }
+            val partFile = File(destFile.parentFile, destFile.name + ".part")
+            val resp = PlatformHttp.send(
+                "GET", downloadUrl, connectTimeoutSec = 30, timeoutSec = 180, followRedirects = true,
+            )
+            if (resp.statusCode !in 200..299) { resp.close(); return@withContext null }
+            val contentLength = resp.header("Content-Length")?.toLongOrNull() ?: -1L
+            resp.body.use { input ->
+                partFile.outputStream().use { output ->
+                    val buffer = ByteArray(16 * 1024)
                     var downloaded = 0L
                     var read: Int
                     while (input.read(buffer).also { read = it } != -1) {
@@ -133,6 +123,15 @@ object UpdateManager {
                     }
                 }
             }
+            if (!partFile.exists() || partFile.length() <= 0L) {
+                partFile.delete()
+                return@withContext null
+            }
+            destFile.delete()
+            if (!partFile.renameTo(destFile)) {
+                partFile.copyTo(destFile, overwrite = true)
+                partFile.delete()
+            }
             onProgress(1f)
             destFile
         } catch (_: Exception) {
@@ -141,9 +140,50 @@ object UpdateManager {
     }
 
     /**
-     * MSI dosyasını sessizce kurar, uygulama açık kalır.
-     * true = başarılı, false = hata
+     * Masaüstü MSI güncellemesini bağımsız süreçte kurup kurulum biter bitmez uygulamayı yeniden açar.
+     *
+     * Önceki sürümde `msiexec` uygulama içinden beklenirken Windows Installer açık olan `Furcord.exe`
+     * sürecini dosya kilidi nedeniyle sonlandırıyor ve `restartApp()` satırına hiç ulaşılamıyordu.
+     * Bu yöntemde dış VBScript önce Furcord'un kapanmasını bekler, `msiexec /quiet /norestart` bitene
+     * kadar bekler ve hemen ardından yeni `Furcord.exe`'yi başlatır.
      */
+    suspend fun installMsiAndRestart(file: File): Boolean = withContext(Dispatchers.IO) {
+        try {
+            val candidates = resolveAppExecutableCandidates()
+            val vbs = File(System.getProperty("java.io.tmpdir"), "furcord_update_restart.vbs")
+            fun escVbs(s: String) = s.replace("\"", "\"\"")
+            vbs.writeText(buildString {
+                appendLine("On Error Resume Next")
+                appendLine("Set wsh = CreateObject(\"WScript.Shell\")")
+                appendLine("Set fso = CreateObject(\"Scripting.FileSystemObject\")")
+                // Eski Furcord sürecinin tamamen kapanıp dosya kilitlerini bırakması için kısa bekleme
+                appendLine("WScript.Sleep 1200")
+                appendLine("msiCmd = \"msiexec.exe /i \"\"${escVbs(file.absolutePath)}\"\" /quiet /norestart\"")
+                appendLine("rc = wsh.Run(msiCmd, 0, True)")
+                appendLine("WScript.Sleep 500")
+                appendLine("launched = False")
+                for (exe in candidates) {
+                    appendLine("If (Not launched) And fso.FileExists(\"${escVbs(exe)}\") Then")
+                    appendLine("    wsh.Run \"\"\"${escVbs(exe)}\"\"\", 1, False")
+                    appendLine("    launched = True")
+                    appendLine("End If")
+                }
+            })
+            ProcessBuilder("wscript.exe", "//b", "//nologo", vbs.absolutePath).start()
+            // Hemen çık ki msiexec dosya kilidine takılmadan birkaç saniyede kurulumu bitirip uygulamayı açsın
+            Thread {
+                try { Thread.sleep(250) } catch (_: InterruptedException) {}
+                kotlin.system.exitProcess(0)
+            }.apply { isDaemon = false; start() }
+            true
+        } catch (_: Exception) {
+            // Yedek: eski davranış
+            val ok = installMsi(file)
+            if (ok) restartApp()
+            ok
+        }
+    }
+
     suspend fun installMsi(file: File): Boolean = withContext(Dispatchers.IO) {
         try {
             val process = ProcessBuilder(
@@ -157,18 +197,20 @@ object UpdateManager {
         }
     }
 
-    /** Kurulum bitti, uygulamayı yeniden başlat (VBScript ile Job Object'ten bağımsız). */
     fun restartApp() {
-        val appExe = resolveAppExecutablePath()
+        val candidates = resolveAppExecutableCandidates()
+        val appExe = candidates.firstOrNull { File(it).exists() } ?: candidates.firstOrNull().orEmpty()
+        if (appExe.isBlank()) kotlin.system.exitProcess(0)
         val vbs = File(System.getProperty("java.io.tmpdir"), "furcord_restart.vbs")
+        val esc = appExe.replace("\"", "\"\"")
         vbs.writeText(buildString {
-            appendLine("WScript.Sleep 1000")
+            appendLine("WScript.Sleep 800")
             appendLine("Set wsh = CreateObject(\"WScript.Shell\")")
-            appendLine("If CreateObject(\"Scripting.FileSystemObject\").FileExists(\"$appExe\") Then")
-            appendLine("    wsh.Run \"\"\"$appExe\"\"\", 1, False")
+            appendLine("If CreateObject(\"Scripting.FileSystemObject\").FileExists(\"$esc\") Then")
+            appendLine("    wsh.Run \"\"\"$esc\"\"\", 1, False")
             appendLine("End If")
         })
-        ProcessBuilder("wscript", "//b", "//nologo", vbs.absolutePath).start()
+        ProcessBuilder("wscript.exe", "//b", "//nologo", vbs.absolutePath).start()
         kotlin.system.exitProcess(0)
     }
 }

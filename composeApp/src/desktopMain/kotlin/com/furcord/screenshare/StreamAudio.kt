@@ -120,7 +120,7 @@ internal object StreamAudio {
 
     private fun playLoop() {
         val fmt = AudioFormat(RATE.toFloat(), 16, 2, true, false)
-        val line: SourceDataLine = com.furcord.voice.AudioDevices.outputLine(com.furcord.auth.AppPrefs.speakerDevice, fmt)
+        val line: SourceDataLine = com.furcord.voice.DesktopAudioDevices.outputLine(com.furcord.auth.AppPrefs.speakerDevice, fmt)
         line.open(fmt, FRAME * 4 * 10)                     // ~200 ms tampon
         line.start()
         val bytes = ByteArray(FRAME * 4)

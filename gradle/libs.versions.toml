@@ -7,6 +7,9 @@ kotlinx-serialization   = "1.7.3"
 webrtc-java             = "0.8.0"
 jjwt                    = "0.12.5"
 okhttp                  = "4.12.0"
+agp                     = "8.12.3"
+androidx-activity       = "1.9.3"
+androidx-core           = "1.15.0"
 
 [libraries]
 kotlinx-serialization-json          = { module = "org.jetbrains.kotlinx:kotlinx-serialization-json",            version.ref = "kotlinx-serialization" }
@@ -20,8 +23,13 @@ jjwt-impl                           = { module = "io.jsonwebtoken:jjwt-impl",   
 jjwt-jackson                        = { module = "io.jsonwebtoken:jjwt-jackson",                                version.ref = "jjwt" }
 okhttp                              = { module = "com.squareup.okhttp3:okhttp",                                  version.ref = "okhttp" }
 
+androidx-activity-compose                 = { module = "androidx.activity:activity-compose", version.ref = "androidx-activity" }
+androidx-core-ktx                           = { module = "androidx.core:core-ktx", version.ref = "androidx-core" }
+kotlinx-coroutines-android          = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-android",           version.ref = "coroutines" }
+
 [plugins]
 kotlinMultiplatform  = { id = "org.jetbrains.kotlin.multiplatform",        version.ref = "kotlin" }
 composeMultiplatform = { id = "org.jetbrains.compose",                     version.ref = "compose-multiplatform" }
 composeCompiler      = { id = "org.jetbrains.kotlin.plugin.compose",       version.ref = "kotlin" }
 kotlinSerialization  = { id = "org.jetbrains.kotlin.plugin.serialization", version.ref = "kotlin" }
+androidApplication   = { id = "com.android.application",                 version.ref = "agp" }

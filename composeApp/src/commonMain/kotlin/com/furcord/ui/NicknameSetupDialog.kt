@@ -55,7 +55,7 @@ fun NicknameSetupDialog(
             Modifier
                 .background(BgDialN, RoundedCornerShape(12.dp))
                 .padding(32.dp)
-                .width(380.dp),
+                .widthIn(max = 380.dp).fillMaxWidth(),
         ) {
             Text(
                 "Kullan\u0131c\u0131 Ad\u0131 Olu\u015ftur",

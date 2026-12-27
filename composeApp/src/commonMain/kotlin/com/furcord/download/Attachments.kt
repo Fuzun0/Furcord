@@ -41,7 +41,7 @@ object Attachments {
             }
     }
 
-    private val cacheDir = File(System.getProperty("user.home"), ".furcord/att_cache").also { it.mkdirs() }
+    private val cacheDir = File(com.furcord.platform.appDataDir(), ".furcord/att_cache").also { it.mkdirs() }
     private val openDir  = File(cacheDir, "open").also { it.mkdirs() }
 
     private val mimeByExt = mapOf(
@@ -98,11 +98,12 @@ object Attachments {
             val mime  = mimeOf(file.name)
 
             if (mime.startsWith("image/")) {
-                // Küçük görsel/GIF: aynen (animasyon ve biçim korunur) mesajın içine göm
-                if (bytes.size <= INLINE_LIMIT) {
+                val needsExifFix = mime == "image/jpeg" && com.furcord.platform.readJpegExifOrientation(bytes) > 1
+                // Küçük görsel/GIF (ve EXIF döndürmesi gerekmeyenler): aynen mesajın içine göm
+                if (bytes.size <= INLINE_LIMIT && !needsExifFix) {
                     return@withContext "data:$mime;base64," + Base64.getEncoder().encodeToString(bytes)
                 }
-                // Büyük statik görsel: oranı koruyarak küçült
+                // Büyük veya EXIF döndürmesi gereken statik görsel: pikselleri düzeltip oranı koruyarak küçült
                 if (mime != "image/gif") {
                     runCatching { ImageData.toDataUrl(bytes, maxSide = 1920, maxBytes = 700_000) }
                         .getOrNull()?.let { return@withContext it }

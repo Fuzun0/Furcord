@@ -24,11 +24,6 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
-import javax.sound.sampled.AudioFormat
-import javax.sound.sampled.AudioSystem
-import javax.sound.sampled.DataLine
-import javax.sound.sampled.SourceDataLine
-import javax.sound.sampled.TargetDataLine
 
 /**
  * Gerçek zamanlı çok kullanıcılı ses motoru.
@@ -42,7 +37,6 @@ import javax.sound.sampled.TargetDataLine
  */
 object VoiceEngine {
 
-    private val FORMAT              = AudioFormat(48000f, 16, 1, true, false)
     private const val SAMPLE_RATE         = 48_000
     private const val SAMPLES_FRAME       = 960                 // 20 ms @ 48 kHz
     private const val FRAME_BYTES         = SAMPLES_FRAME * 2
@@ -63,6 +57,8 @@ object VoiceEngine {
     private const val WATCH_MAGIC         = 0x57415443         // "WATC" — izleyici → yayıncı isteği
     private const val QUAL_MAGIC          = 0x5155414C         // "QUAL" — izleyici → yayıncı: istenen çözünürlük (8 bayt; eski sürümler yok sayar)
     private const val SAUD_MAGIC          = 0x53415544         // "SAUD" — yayın sesi (Opus stereo): [magic:4][seq:4][opus]
+    private const val PING_MAGIC          = 0x50494E47         // "PING" — LAN/NAT delik açma + uç nokta öğrenme: [magic:4][uidHash:4]
+    private const val LEARNED_TTL_MS      = 12_000L
     private const val MAX_UDP_PAYLOAD     = 65_507 // RFC 768 maks. UDP yükü
 
     private val STUN_SERVERS = listOf(
@@ -101,10 +97,13 @@ object VoiceEngine {
 
     var localPublicIp: String = ""; private set
     var localPort: Int = 0;         private set
+    var localLanIp: String = "";    private set
+    var localLanPort: Int = 0;      private set
+    @Volatile private var selfUidHashCurrent: Int = 0
 
     private var socket:        DatagramSocket? = null
-    @Volatile private var micLine:       TargetDataLine? = null
-    @Volatile private var speakerLine:   SourceDataLine? = null
+    @Volatile private var micLine:       CaptureLine? = null
+    @Volatile private var speakerLine:   PlaybackLine? = null
     private var engineScope:   CoroutineScope? = null
     private var relayClient:   RelayClient?    = null
     private var shutdownLatch: CountDownLatch? = null
@@ -112,7 +111,10 @@ object VoiceEngine {
     private var encoder:       OpusEncoder?    = null
 
     private val peers        = ConcurrentHashMap<String, VoicePeer>()
-    private val peerAddrs    = ConcurrentHashMap<String, InetSocketAddress>()   // uid → önceden çözülmüş adres
+    private val peerAddrs    = ConcurrentHashMap<String, InetSocketAddress>()   // uid → WAN adres
+    private val peerLanAddrs = ConcurrentHashMap<String, InetSocketAddress>()   // uid → LAN adres (aynı Wi-Fi için)
+    private val learnedAddrs = ConcurrentHashMap<Int, InetSocketAddress>()      // uidHash → gelen paketten doğrulanan canlı adres
+    private val learnedAt    = ConcurrentHashMap<Int, Long>()
     private val peerBuffers  = ConcurrentHashMap<Int, PeerBuffer>()
     private val decoders     = ConcurrentHashMap<Int, OpusDecoder>()            // yalnızca receive thread kullanır
     private val lastSeqs     = ConcurrentHashMap<Int, Int>()
@@ -160,10 +162,20 @@ object VoiceEngine {
 
     // ── Start / Stop ──────────────────────────────────────────────────────────
 
+    /** Platform bildirimlerinde (Android ön plan servisi) gösterilecek kanal adı. */
+    @Volatile var channelLabel: String = ""
+    /** Dışarıdan (ör. Android bildirimindeki "Bağlantıyı kes") tam çıkış isteği; UI bağlar. */
+    @Volatile var externalDisconnect: (() -> Unit)? = null
+    /** Son [start] başarısızlığının nedeni (kullanıcıya gösterilebilir). */
+    @Volatile var lastError: String = ""
+
     suspend fun start(selfUidHash: Int, channelId: String = ""): Boolean = withContext(Dispatchers.IO) {
         // Kanal değiştirirken önceki oturum tamamen kapatılır.
         if (isActive) stop()
+        lastError = ""
+        com.furcord.platform.VoicePlatform.prepare()?.let { lastError = it; return@withContext false }
         channelIdHash = if (channelId.isNotBlank()) channelId.hashCode() else selfUidHash
+        selfUidHashCurrent = selfUidHash
         try {
             socket = DatagramSocket().apply {
                 // Büyük tamponlar: ekran paylaşımı kareleri onlarca paket halinde patlar; varsayılan
@@ -171,32 +183,34 @@ object VoiceEngine {
                 runCatching { receiveBufferSize = 4 * 1024 * 1024 }
                 runCatching { sendBufferSize    = 2 * 1024 * 1024 }
             }
+            localLanIp   = discoverLanIp()
+            localLanPort = socket!!.localPort
             val stun = stunDiscover()
             if (stun != null) {
                 localPublicIp = stun.first; localPort = stun.second
             } else {
-                localPublicIp = runCatching { InetAddress.getLocalHost().hostAddress }.getOrDefault("127.0.0.1")
-                localPort     = socket!!.localPort
+                localPublicIp = localLanIp.ifEmpty {
+                    runCatching { InetAddress.getLocalHost().hostAddress }.getOrDefault("127.0.0.1")
+                }
+                localPort = localLanPort
             }
 
-            // Simetrik NAT tespiti: ikinci STUN farklı port veriyorsa simetrik NAT
-            val isSymmetricNat = detectSymmetricNat()
-            if (isSymmetricNat) {
+            // Simetrik NAT tespiti: yalnızca relay sunucusu tanımlıysa TCP relay'e geç
+            val rs = relayServer
+            val isSymmetricNat = rs != null && detectSymmetricNat()
+            if (isSymmetricNat && rs != null) {
                 isRelayMode = true
-                val rs = relayServer
-                if (rs != null) {
-                    val rc = RelayClient(
-                        host          = rs.first,
-                        port          = rs.second,
-                        channelIdHash = channelIdHash,
-                        selfUidHash   = selfUidHash,
-                        onFrame       = { fromUidHash, data ->
-                            handleVoicePacket(fromUidHash, RELAY_SEQ, data, 0, data.size)
-                        },
-                    )
-                    rc.connect()
-                    relayClient = rc
-                }
+                val rc = RelayClient(
+                    host          = rs.first,
+                    port          = rs.second,
+                    channelIdHash = channelIdHash,
+                    selfUidHash   = selfUidHash,
+                    onFrame       = { fromUidHash, data ->
+                        handleVoicePacket(fromUidHash, RELAY_SEQ, data, 0, data.size)
+                    },
+                )
+                rc.connect()
+                relayClient = rc
             }
 
             encoder = OpusEncoder(SAMPLE_RATE, 1, OpusApplication.OPUS_APPLICATION_VOIP).apply {
@@ -208,12 +222,10 @@ object VoiceEngine {
                 setPacketLossPercent(8)
             }
 
-            val micInfo = DataLine.Info(TargetDataLine::class.java, FORMAT)
-            if (!AudioSystem.isLineSupported(micInfo)) { stop(); return@withContext false }
+            if (!AudioDevices.isInputSupported()) { stop(); return@withContext false }
             micLine = openMic(AppPrefs.micDevice)
 
-            val spkInfo = DataLine.Info(SourceDataLine::class.java, FORMAT)
-            if (!AudioSystem.isLineSupported(spkInfo)) { stop(); return@withContext false }
+            if (!AudioDevices.isOutputSupported()) { stop(); return@withContext false }
             // Hat tamponu küçük tutulur → gecikme düşük; mixer hattın doluluğuna göre üretir.
             speakerLine = openSpeaker(AppPrefs.speakerDevice)
 
@@ -224,26 +236,16 @@ object VoiceEngine {
             engineScope!!.launch { try { captureLoop(selfUidHash) } finally { latch.countDown() } }
             engineScope!!.launch { try { receiveLoop()            } finally { latch.countDown() } }
             engineScope!!.launch { try { mixerLoop()              } finally { latch.countDown() } }
+            engineScope!!.launch { keepAliveLoop(selfUidHash) }
+            com.furcord.platform.VoicePlatform.onJoined(channelLabel.ifBlank { "Ses kanalı" })
             true
         } catch (_: Exception) { stop(); false }
     }
 
     /** Seçili aygıttan aç; başarısızsa sistem varsayılanına düş. */
-    private fun openMic(name: String): TargetDataLine {
-        if (name.isNotBlank()) runCatching {
-            return AudioDevices.inputLine(name, FORMAT).apply { open(FORMAT, FRAME_BYTES * 4); start() }
-        }
-        return (AudioSystem.getLine(DataLine.Info(TargetDataLine::class.java, FORMAT)) as TargetDataLine)
-            .apply { open(FORMAT, FRAME_BYTES * 4); start() }
-    }
+    private fun openMic(name: String): CaptureLine = AudioDevices.openInput(name, FRAME_BYTES * 4)
 
-    private fun openSpeaker(name: String): SourceDataLine {
-        if (name.isNotBlank()) runCatching {
-            return AudioDevices.outputLine(name, FORMAT).apply { open(FORMAT, FRAME_BYTES * 8); start() }
-        }
-        return (AudioSystem.getLine(DataLine.Info(SourceDataLine::class.java, FORMAT)) as SourceDataLine)
-            .apply { open(FORMAT, FRAME_BYTES * 8); start() }
-    }
+    private fun openSpeaker(name: String): PlaybackLine = AudioDevices.openOutput(name, FRAME_BYTES * 8)
 
     /** Mikrofon aygıtını kaydet; ses oturumu açıksa anında değiştir. */
     fun switchInput(name: String) {
@@ -265,6 +267,7 @@ object VoiceEngine {
 
     fun stop() {
         isActive = false
+        com.furcord.platform.VoicePlatform.onLeft()
 
         // 1) Soketi kapat → receiveLoop'taki bloklu receive() SocketException ile çıkar.
         val sock = socket; socket = null
@@ -287,11 +290,13 @@ object VoiceEngine {
 
         relayClient?.disconnect(); relayClient = null
         encoder = null
-        peers.clear(); peerAddrs.clear(); peerBuffers.clear(); decoders.clear(); lastSeqs.clear()
+        peers.clear(); peerAddrs.clear(); peerLanAddrs.clear(); learnedAddrs.clear(); learnedAt.clear()
+        peerBuffers.clear(); decoders.clear(); lastSeqs.clear()
         peerVolumes.clear(); prevPeerVols.clear()
         speakingTimestamps.clear(); lastGoodFrames.clear(); plcCountMap.clear()
         seqCounter.set(0)
-        localPort = 0; localPublicIp = ""
+        localPort = 0; localPublicIp = ""; localLanPort = 0; localLanIp = ""
+        selfUidHashCurrent = 0
         isMuted = false; isDeafened = false; isRelayMode = false
     }
 
@@ -305,17 +310,39 @@ object VoiceEngine {
     // ── Ekran paylaşımı taşıma (ses soketini paylaşır) ───────────────────────
 
     /**
-     * JPEG karesini parçalara bölerek [targetUidHashes] içindeki peer'lara gönderir.
-     * @param seq artan kare numarası (parça birleştirme için)
+     * Bir eşe paket gönderilecek hedef adres(ler):
+     *  • Yakın zamanda o eşten doğrulanmış paket geldiyse öğrenilen canlı adres (LAN veya gerçek CGNAT portu).
+     *  • Henüz paket gelmediyse: aynı genel IP'deysek (aynı ev Wi-Fi / modem!) LAN adresi önce olmak üzere
+     *    hem LAN hem WAN adresine yollanır — modem NAT hairpinning desteklemese bile bağlantı kurulur.
      */
+    private fun targetAddrsForPeer(peer: VoicePeer): List<InetSocketAddress> {
+        val h = peer.uid.hashCode()
+        val learned = learnedAddrs[h]
+        val at = learnedAt[h] ?: 0L
+        if (learned != null && System.currentTimeMillis() - at < LEARNED_TTL_MS) {
+            return listOf(learned)
+        }
+        val wan = peerAddrs[peer.uid]
+        val lan = peerLanAddrs[peer.uid]
+        val sameRouter = localPublicIp.isNotEmpty() && peer.ip == localPublicIp
+        val list = if (sameRouter) listOfNotNull(lan, wan) else listOfNotNull(wan, lan)
+        return list.distinct()
+    }
+
+    private fun allProbeAddrsForPeer(peer: VoicePeer): List<InetSocketAddress> =
+        listOfNotNull(learnedAddrs[peer.uid.hashCode()], peerLanAddrs[peer.uid], peerAddrs[peer.uid]).distinct()
+
+    /** JPEG karesini parçalara bölerek [targetUidHashes] içindeki peer'lara gönderir. */
     fun sendScreenPackets(jpegBytes: ByteArray, seq: Int, targetUidHashes: Set<Int>) {
         if (!isActive) return
         val targets = peers.values.filter { it.uid.hashCode() in targetUidHashes }
-            .mapNotNull { peerAddrs[it.uid] }
+            .flatMap { targetAddrsForPeer(it) }
+            .distinct()
         if (targets.isEmpty()) return
         val sock = socket ?: return
         val totalFrags = ((jpegBytes.size - 1) / SCREEN_CHUNK_SIZE + 1)
         if (totalFrags > 255) return
+        val hint16 = (selfUidHashCurrent and 0xFFFF).toShort()
         var offset = 0
         var fragIdx = 0
         while (offset < jpegBytes.size) {
@@ -326,7 +353,7 @@ object VoiceEngine {
                 putInt(seq)
                 put(fragIdx.toByte())
                 put(totalFrags.toByte())
-                put(0); put(0)
+                putShort(hint16)
             }
             System.arraycopy(jpegBytes, offset, pkt, 12, chunkLen)
             for (addr in targets) runCatching { sock.send(DatagramPacket(pkt, pkt.size, addr)) }
@@ -335,24 +362,34 @@ object VoiceEngine {
         }
     }
 
-    /** "Yayın var" duyurusu (veri yok) — izlemeyenlerin de yayını görebilmesi için tüm peer'lara. */
+    /** "Yayın var" duyurusu (16 B: başlık + selfUidHash) — tüm peer'ların hem LAN hem WAN uçlarına gider. */
     fun sendScreenAnnounce(seq: Int) {
         if (!isActive) return
         val sock = socket ?: return
-        val pkt = ByteBuffer.allocate(12).apply {
-            putInt(SCREEN_MAGIC); putInt(seq); put(0); put(0); put(0); put(0)
+        val hint16 = (selfUidHashCurrent and 0xFFFF).toShort()
+        val pkt = ByteBuffer.allocate(16).apply {
+            putInt(SCREEN_MAGIC)
+            putInt(seq)
+            put(0)
+            put(0) // totalFrags = 0 → duyuru
+            putShort(hint16)
+            putInt(selfUidHashCurrent)
         }.array()
-        for (addr in peerAddrs.values) runCatching { sock.send(DatagramPacket(pkt, pkt.size, addr)) }
+        val addrs = peers.values.flatMap { allProbeAddrsForPeer(it) }.distinct()
+        for (addr in addrs) runCatching { sock.send(DatagramPacket(pkt, pkt.size, addr)) }
     }
 
-    /** Yayıncıya "bu yayını izliyorum" isteği gönderir (yayıncı sadece izleyenlere kare yollar). */
+    /** Yayıncıya "bu yayını izliyorum" isteği gönderir (ikinci 4 baytta izleyici uidHash taşır; 8 bayt geriye uyumlu). */
     fun sendWatchRequest(broadcasterUidHash: Int) {
         if (!isActive) return
         val sock = socket ?: return
         val peer = peers.values.find { it.uid.hashCode() == broadcasterUidHash } ?: return
-        val addr = peerAddrs[peer.uid] ?: return
-        val pkt = ByteBuffer.allocate(8).apply { putInt(WATCH_MAGIC); putInt(seqCounter.get()) }.array()
-        runCatching { sock.send(DatagramPacket(pkt, pkt.size, addr)) }
+        val addrs = allProbeAddrsForPeer(peer)
+        val pkt = ByteBuffer.allocate(8).apply {
+            putInt(WATCH_MAGIC)
+            putInt(selfUidHashCurrent)
+        }.array()
+        for (addr in addrs) runCatching { sock.send(DatagramPacket(pkt, pkt.size, addr)) }
     }
 
     /** Yayıncıya bu izleyicinin istediği en büyük yüksekliği bildirir (0 = otomatik/kaynak). */
@@ -360,16 +397,18 @@ object VoiceEngine {
         if (!isActive) return
         val sock = socket ?: return
         val peer = peers.values.find { it.uid.hashCode() == broadcasterUidHash } ?: return
-        val addr = peerAddrs[peer.uid] ?: return
+        val addrs = targetAddrsForPeer(peer)
         val pkt = ByteBuffer.allocate(8).apply { putInt(QUAL_MAGIC); putInt(maxHeight) }.array()
-        runCatching { sock.send(DatagramPacket(pkt, pkt.size, addr)) }
+        for (addr in addrs) runCatching { sock.send(DatagramPacket(pkt, pkt.size, addr)) }
     }
 
     /** Yayın sesini (Opus) yalnızca [targetUidHashes] içindeki izleyicilere gönderir. */
     fun sendStreamAudio(opus: ByteArray, len: Int, seq: Int, targetUidHashes: Set<Int>) {
         if (!isActive) return
         val sock = socket ?: return
-        val targets = peers.values.filter { it.uid.hashCode() in targetUidHashes }.mapNotNull { peerAddrs[it.uid] }
+        val targets = peers.values.filter { it.uid.hashCode() in targetUidHashes }
+            .flatMap { targetAddrsForPeer(it) }
+            .distinct()
         if (targets.isEmpty()) return
         val pkt = ByteArray(8 + len)
         ByteBuffer.wrap(pkt).putInt(SAUD_MAGIC).putInt(seq)
@@ -395,12 +434,16 @@ object VoiceEngine {
         lastGoodFrames.keys.filter     { it !in newHashSet }.forEach { lastGoodFrames.remove(it) }
         plcCountMap.keys.filter        { it !in newHashSet }.forEach { plcCountMap.remove(it) }
         speakingTimestamps.keys.filter { it !in newHashSet }.forEach { speakingTimestamps.remove(it) }
+        learnedAddrs.keys.filter       { it !in newHashSet }.forEach { learnedAddrs.remove(it); learnedAt.remove(it) }
         val added = newPeers.filter { !peers.containsKey(it.uid) }
-        peers.clear(); peerAddrs.clear()
+        peers.clear(); peerAddrs.clear(); peerLanAddrs.clear()
         newPeers.forEach {
             peers[it.uid] = it
             peerBuffers.getOrPut(it.uid.hashCode()) { PeerBuffer() }
             runCatching { peerAddrs[it.uid] = InetSocketAddress(InetAddress.getByName(it.ip), it.port) }
+            if (it.lanIp.isNotEmpty() && it.lanPort > 0) {
+                runCatching { peerLanAddrs[it.uid] = InetSocketAddress(InetAddress.getByName(it.lanIp), it.lanPort) }
+            }
         }
         // Kaydedilmiş kişiye özel ses seviyelerini uygula
         newPeers.forEach {
@@ -410,9 +453,13 @@ object VoiceEngine {
                 peerVolumes[h] = saved   // 1f de yazilir: bir daha disk okunmasin
             }
         }
+        val pingPkt = if (selfUidHashCurrent != 0) {
+            ByteBuffer.allocate(8).putInt(PING_MAGIC).putInt(selfUidHashCurrent).array()
+        } else ByteArray(1)
         for (peer in added) {
-            val addr = peerAddrs[peer.uid] ?: continue
-            runCatching { socket?.send(DatagramPacket(ByteArray(1), 1, addr)) }   // hole punching
+            for (addr in allProbeAddrsForPeer(peer)) {
+                runCatching { socket?.send(DatagramPacket(pingPkt, pingPkt.size, addr)) }
+            }
         }
     }
 
@@ -507,7 +554,8 @@ object VoiceEngine {
             ByteBuffer.wrap(pktBufV, 0, HEADER_BYTES).putInt(seq).putInt(selfHashForVad)
             val sock = socket ?: return false
             val len = HEADER_BYTES + n
-            for (addr in peerAddrs.values) {
+            val addrs = peers.values.flatMap { targetAddrsForPeer(it) }.distinct()
+            for (addr in addrs) {
                 runCatching { sock.send(DatagramPacket(pktBufV, len, addr)) }
             }
         }
@@ -530,9 +578,21 @@ object VoiceEngine {
             }
             if (dp.length >= 8) {
                 val magic = ByteBuffer.wrap(buf, 0, 4).int
+                // LAN/NAT delik açma ve canlı uç nokta öğrenme
+                if (magic == PING_MAGIC && dp.length == 8) {
+                    val h = ByteBuffer.wrap(buf, 4, 4).int
+                    learnEndpoint(h, dp)
+                    continue
+                }
                 // Ekran paylaşımı → ScreenEngine
                 if (dp.length >= 12 && magic == SCREEN_MAGIC) {
-                    onScreenFrame?.invoke(buf.copyOfRange(0, dp.length), senderHashOf(dp))
+                    val totalFrags = buf[9].toInt() and 0xFF
+                    val explicitHash = if (totalFrags == 0 && dp.length >= 16) ByteBuffer.wrap(buf, 12, 4).int else 0
+                    val hint16 = ByteBuffer.wrap(buf, 10, 2).short.toInt() and 0xFFFF
+                    if (explicitHash != 0) learnEndpoint(explicitHash, dp)
+                    val h = if (explicitHash != 0) explicitHash else senderHashOf(dp, hint16)
+                    if (h != 0) learnEndpoint(h, dp)
+                    onScreenFrame?.invoke(buf.copyOfRange(0, dp.length), h)
                     continue
                 }
                 // Yayın sesi → StreamAudio
@@ -548,13 +608,19 @@ object VoiceEngine {
                 }
                 // İzleyici isteği → yayıncı tarafı
                 if (magic == WATCH_MAGIC && dp.length == 8) {
-                    val h = senderHashOf(dp)
+                    val arg = ByteBuffer.wrap(buf, 4, 4).int
+                    val knownPeerHash = peers.values.any { it.uid.hashCode() == arg }
+                    val h = if (knownPeerHash && arg != 0) {
+                        learnEndpoint(arg, dp)
+                        arg
+                    } else senderHashOf(dp)
                     if (h != 0) onWatchRequest?.invoke(h)
                     continue
                 }
             }
             if (dp.length <= HEADER_BYTES) continue
             val uidHash = ByteBuffer.wrap(buf, 4, 4).int
+            learnEndpoint(uidHash, dp)
             speakingTimestamps[uidHash] = System.currentTimeMillis()
             if (isDeafened) continue
             val seq = ByteBuffer.wrap(buf, 0, 4).int
@@ -562,10 +628,59 @@ object VoiceEngine {
         }
     }
 
-    private fun senderHashOf(dp: DatagramPacket): Int {
-        val ip = dp.address.hostAddress; val port = dp.port
-        return peers.values.find { it.ip == ip && it.port == port }?.uid?.hashCode() ?: 0
+    private fun learnEndpoint(uidHash: Int, dp: DatagramPacket) {
+        if (uidHash == 0 || uidHash == selfUidHashCurrent) return
+        val addr = dp.address ?: return
+        if (peers.values.none { it.uid.hashCode() == uidHash }) return
+        val isa = InetSocketAddress(addr, dp.port)
+        learnedAddrs[uidHash] = isa
+        learnedAt[uidHash] = System.currentTimeMillis()
     }
+
+    private fun senderHashOf(dp: DatagramPacket, hint16: Int = 0): Int {
+        val addr = dp.address ?: return 0
+        val ip = addr.hostAddress; val port = dp.port
+        // 1) Canlı öğrenilmiş uç nokta (LAN veya CGNAT gerçek port)
+        learnedAddrs.entries.firstOrNull { (_, a) -> a.address?.hostAddress == ip && a.port == port }
+            ?.key?.let { return it }
+        // 2) Kayıtlı WAN ya da LAN (ip, port) tam eşleşme
+        peers.values.firstOrNull {
+            (it.ip == ip && it.port == port) || (it.lanIp.isNotEmpty() && it.lanIp == ip && it.lanPort == port)
+        }?.let { return it.uid.hashCode() }
+        // 3) Paket başlığındaki 16-bit uidHash ipucu (port CGNAT tarafından değişmişse bile eşleştirir)
+        if (hint16 != 0) {
+            val matches = peers.values.filter { (it.uid.hashCode() and 0xFFFF) == hint16 }
+            if (matches.size == 1) return matches[0].uid.hashCode()
+        }
+        // 4) Aynı IP'de tek uzak eş varsa (ör. aynı IP'den port kayması veya kanalda tek kişi)
+        val byIp = peers.values.filter { it.ip == ip || (it.lanIp.isNotEmpty() && it.lanIp == ip) }
+        if (byIp.size == 1) return byIp[0].uid.hashCode()
+        if (peers.size == 1) return peers.values.first().uid.hashCode()
+        return 0
+    }
+
+    /** Sessizlikte de LAN/NAT deliklerini canlı tutan hafif PING döngüsü (1.5 sn'de bir 8 bayt). */
+    private suspend fun keepAliveLoop(selfUidHash: Int) {
+        val pkt = ByteBuffer.allocate(8).putInt(PING_MAGIC).putInt(selfUidHash).array()
+        while (isActive) {
+            val sock = socket
+            if (sock != null) {
+                val addrs = peers.values.flatMap { allProbeAddrsForPeer(it) }.distinct()
+                for (addr in addrs) {
+                    runCatching { sock.send(DatagramPacket(pkt, pkt.size, addr)) }
+                }
+            }
+            kotlinx.coroutines.delay(1_500)
+        }
+    }
+
+    /** Varsayılan ağ arayüzünün yerel (LAN) IPv4 adresini paket göndermeden bulur. */
+    private fun discoverLanIp(): String = runCatching {
+        DatagramSocket().use { s ->
+            s.connect(InetAddress.getByName("8.8.8.8"), 80)
+            s.localAddress?.hostAddress?.takeIf { it != "0.0.0.0" && !it.startsWith("127.") } ?: ""
+        }
+    }.getOrDefault("")
 
     /**
      * Bir Opus paketini çözüp peer'ın jitter tamponuna yazar.

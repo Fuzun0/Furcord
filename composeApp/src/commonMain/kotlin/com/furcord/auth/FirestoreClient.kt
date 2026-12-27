@@ -6,10 +6,6 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.decodeFromString
 import java.io.File
 import java.net.URI
-import java.net.http.HttpClient
-import java.net.http.HttpRequest
-import java.net.http.HttpResponse
-import java.time.Duration
 
 private const val PROJECT_ID = "furcord-13ab3"
 private const val BASE = "https://firestore.googleapis.com/v1/projects/$PROJECT_ID/databases/(default)/documents"
@@ -49,8 +45,26 @@ data class ChatMessage(
     val votes:        Map<String, List<Int>> = emptyMap(),
 )
 
-/** Ses kanalına bağlı bir eşin bağlantı bilgileri. */
-data class VoicePeer(val uid: String, val ip: String, val port: Int, val isBroadcasting: Boolean = false)
+/** users/{uid} belgesi — masaüstü ve mobil aynı hesabı aynı verilerle görsün diye. */
+data class UserProfileDoc(
+    val displayName:   String,
+    val photoURL:      String,
+    val nickname:      String,
+    val furcordId:     String,
+    val joinSoundId:   String,
+    /** null = alan hiç yazılmamış (eski sürüm); boş liste = kullanıcının sunucusu yok. */
+    val joinedServers: List<Pair<String, String>>?,
+)
+
+/** Ses kanalına bağlı bir eşin bağlantı bilgileri (WAN + aynı ağdaki cihazlar için LAN uç noktası). */
+data class VoicePeer(
+    val uid: String,
+    val ip: String,
+    val port: Int,
+    val isBroadcasting: Boolean = false,
+    val lanIp: String = "",
+    val lanPort: Int = 0,
+)
 
 /** Aktif DM sohbeti — sol panelde ve FAB'da gösterilir. */
 data class DmConversation(
@@ -141,7 +155,7 @@ data class AppVersionInfo(
 /** Disk tabanlı mesaj önbelleği — uygulama kapanıp açılsa da mesajlar kaybolmaz. */
 object MessageStore {
     private fun file(serverId: String) =
-        java.io.File(System.getProperty("user.home"), ".furcord_msgs_$serverId")
+        java.io.File(com.furcord.platform.appDataDir(), ".furcord_msgs_$serverId")
 
     /**
      * Mesajları disk'ten yükler.
@@ -197,9 +211,6 @@ object MessageStore {
 
 object FirestoreClient {
 
-    private val httpClient: HttpClient = HttpClient.newBuilder()
-        .connectTimeout(Duration.ofSeconds(15))
-        .build()
 
     /** Returns the server name if the server exists, throws otherwise. */
     suspend fun getServerName(serverId: String, idToken: String): String =
@@ -246,11 +257,54 @@ object FirestoreClient {
         runCatching { request("DELETE", "$BASE/servers/$serverId/kicked/$uid", idToken = idToken) }
     }
 
-    /** Kullanıcının oluşturduğu sunucuları listeler.
-     * Returns list of (serverId, serverName).
+    /**
+     * Kullanıcının oluşturduğu VEYA üyesi olduğu (servers/{sid}/members/{uid}) tüm sunucuları döner.
+     * Böylece eski masaüstü sürümünde katılınmış sunucular bile mobil/yeni cihazda anında görünür.
      */
     suspend fun getMyServers(creatorUid: String, idToken: String): List<Pair<String, String>> =
         withContext(Dispatchers.IO) {
+            val (listCode, listText) = request(
+                "GET",
+                "$BASE/servers?pageSize=100&mask.fieldPaths=name&mask.fieldPaths=creatorUid",
+                idToken = idToken,
+            )
+            if (listCode in 200..299) {
+                val docs = runCatching { fsJson.decodeFromString<FsListResponse>(listText) }
+                    .getOrNull()?.documents ?: emptyList()
+                val nameById  = LinkedHashMap<String, String>()
+                val owned     = mutableListOf<Pair<String, String>>()
+                val otherIds  = mutableListOf<String>()
+                for (doc in docs) {
+                    val sid  = doc.name.substringAfterLast("/").takeIf { it.isNotEmpty() } ?: continue
+                    val name = doc.fields.str("name").takeIf { it.isNotEmpty() } ?: continue
+                    nameById[sid] = name
+                    if (doc.fields.str("creatorUid") == creatorUid) owned += sid to name
+                    else otherIds += sid
+                }
+                val joined = mutableListOf<Pair<Long, Pair<String, String>>>()
+                if (otherIds.isNotEmpty()) {
+                    val prefix = "projects/$PROJECT_ID/databases/(default)/documents/servers"
+                    for (chunk in otherIds.chunked(100)) {
+                        val paths = chunk.joinToString(",") { "\"$prefix/$it/members/$creatorUid\"" }
+                        val batchBody = """{"documents":[$paths],"mask":{"fieldPaths":["lastSeen"]}}"""
+                        val (bc, bt) = request("POST", "$BASE:batchGet", batchBody, idToken)
+                        if (bc in 200..299) {
+                            val items = runCatching { fsJson.decodeFromString<List<FsBatchItem>>(bt) }
+                                .getOrNull() ?: emptyList()
+                            for (item in items) {
+                                val found = item.found ?: continue
+                                val sid   = found.name.substringBefore("/members/").substringAfterLast("/")
+                                val sname = nameById[sid] ?: continue
+                                joined += found.fields.lng("lastSeen") to (sid to sname)
+                            }
+                        }
+                    }
+                }
+                val joinedSorted = joined.sortedByDescending { it.first }.map { it.second }
+                return@withContext (owned + joinedSorted).distinctBy { it.first }
+            }
+
+            // Yedek: yalnızca oluşturulan sunucular
             val queryUrl = "https://firestore.googleapis.com/v1/projects/$PROJECT_ID/databases/(default)/documents:runQuery"
             val body = """
                 {
@@ -569,8 +623,10 @@ object FirestoreClient {
     suspend fun setVoicePeer(
         serverId: String, channelId: String, uid: String,
         ip: String, port: Int, idToken: String,
+        lanIp: String = "", lanPort: Int = 0,
+        isBroadcasting: Boolean = false,
     ) = withContext(Dispatchers.IO) {
-        val body = """{"fields":{"channelId":{"stringValue":"$channelId"},"ip":{"stringValue":"$ip"},"port":{"integerValue":"$port"},"isBroadcasting":{"booleanValue":false}}}"""
+        val body = """{"fields":{"channelId":{"stringValue":"$channelId"},"ip":{"stringValue":"$ip"},"port":{"integerValue":"$port"},"lanIp":{"stringValue":"$lanIp"},"lanPort":{"integerValue":"$lanPort"},"isBroadcasting":{"booleanValue":$isBroadcasting}}}"""
         request("PATCH", "$BASE/servers/$serverId/voicePeers/$uid", idToken = idToken, body = body)
     }
 
@@ -595,7 +651,14 @@ object FirestoreClient {
                 val uid  = doc.name.substringAfterLast("/").takeIf { it.isNotEmpty() } ?: return@mapNotNull null
                 val ip   = f.str("ip").takeIf { it.isNotEmpty() } ?: return@mapNotNull null
                 val port = f["port"]?.integer?.toIntOrNull() ?: return@mapNotNull null
-                VoicePeer(uid = uid, ip = ip, port = port, isBroadcasting = f.bool("isBroadcasting"))
+                VoicePeer(
+                uid            = uid,
+                ip             = ip,
+                port           = port,
+                isBroadcasting = f.bool("isBroadcasting"),
+                lanIp          = f.str("lanIp"),
+                lanPort        = f["lanPort"]?.integer?.toIntOrNull() ?: 0,
+            )
             }
         }
 
@@ -615,7 +678,14 @@ object FirestoreClient {
             if (chId != filterChannelId) return@mapNotNull null
             val ip   = f.str("ip").takeIf { it.isNotEmpty() } ?: return@mapNotNull null
             val port = f["port"]?.integer?.toIntOrNull() ?: return@mapNotNull null
-            VoicePeer(uid = uid, ip = ip, port = port, isBroadcasting = f.bool("isBroadcasting"))
+            VoicePeer(
+                uid            = uid,
+                ip             = ip,
+                port           = port,
+                isBroadcasting = f.bool("isBroadcasting"),
+                lanIp          = f.str("lanIp"),
+                lanPort        = f["lanPort"]?.integer?.toIntOrNull() ?: 0,
+            )
         }
     }
 
@@ -792,16 +862,49 @@ object FirestoreClient {
     }
 
     suspend fun getUserProfile(uid: String, idToken: String): Triple<String, String, String>? =
+        getUserProfileDoc(uid, idToken)?.let { Triple(it.displayName, it.photoURL, it.nickname) }
+
+    /**
+     * users/{uid} belgesinin tamamı — cihazlar arası (masaüstü ↔ mobil) eşitleme için tek okuma.
+     * [UserProfileDoc.joinedServers] null ise alan henüz hiç yazılmamış demektir.
+     */
+    suspend fun getUserProfileDoc(uid: String, idToken: String): UserProfileDoc? =
         withContext(Dispatchers.IO) {
             val (code, text) = request("GET", "$BASE/users/$uid", idToken = idToken)
+            // 404 = belge yok (yeni hesap) → boş profil; diğer hatalar (ağ vb.) → null (bilinmiyor)
+            if (code == 404) return@withContext UserProfileDoc("", "", "", "", "", null)
             if (code !in 200..299) return@withContext null
             val doc = runCatching { fsJson.decodeFromString<FsDocument>(text) }.getOrNull()
                 ?: return@withContext null
-            Triple(
-                doc.fields.str("displayName"),
-                doc.fields.str("photoURL"),
-                doc.fields.str("nickname"),
+            val joined = doc.fields["joinedServers"]?.let { v ->
+                (v.array?.values ?: emptyList()).mapNotNull { item ->
+                    val f   = item.map?.fields ?: return@mapNotNull null
+                    val sid = f.str("id").takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+                    sid to f.str("name")
+                }
+            }
+            UserProfileDoc(
+                displayName   = doc.fields.str("displayName"),
+                photoURL      = doc.fields.str("photoURL"),
+                nickname      = doc.fields.str("nickname"),
+                furcordId     = doc.fields.str("furcordId"),
+                joinSoundId   = doc.fields.str("joinSoundId"),
+                joinedServers = joined,
             )
+        }
+
+    /** users/{uid}.joinedServers — kullanıcının sunucu listesi (sıralı); diğer alanlara dokunmaz. */
+    suspend fun saveJoinedServers(uid: String, servers: List<Pair<String, String>>, idToken: String): Boolean =
+        withContext(Dispatchers.IO) {
+            fun String.esc() = replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+            val values = servers.joinToString(",") { (id, name) ->
+                """{"mapValue":{"fields":{"id":{"stringValue":"${id.esc()}"},"name":{"stringValue":"${name.esc()}"}}}}"""
+            }
+            val body = """{"fields":{"joinedServers":{"arrayValue":{"values":[$values]}}}}"""
+            val (code, _) = runCatching {
+                request("PATCH", "$BASE/users/$uid?updateMask.fieldPaths=joinedServers", body, idToken)
+            }.getOrElse { return@withContext false }
+            code in 200..299
         }
 
     /** Returns the active users list for a single voice channel document. */
@@ -1226,7 +1329,10 @@ object FirestoreClient {
             "email":{"stringValue":"$escE"},
             "nickname":{"stringValue":"$escNic"}
         }}""".trimIndent()
-        runCatching { request("PATCH", "$BASE/users/$uid", idToken = idToken, body = body) }
+        // updateMask: yalnız bu alanlar yazılır — joinedServers/joinSoundId gibi diğer alanlar silinmez
+        val mask = listOf("displayName", "photoURL", "furcordId", "email", "nickname")
+            .joinToString("&") { "updateMask.fieldPaths=$it" }
+        runCatching { request("PATCH", "$BASE/users/$uid?$mask", idToken = idToken, body = body) }
     }
 
     // ── Server Presence ───────────────────────────────────────────────────────
@@ -1474,17 +1580,15 @@ object FirestoreClient {
     ): StorageUploadResult = withContext(Dispatchers.IO) {
         val encodedPath = java.net.URLEncoder.encode(storagePath, "UTF-8")
         val uploadUrl   = "$STORAGE_BASE?name=$encodedPath"
-        val req = HttpRequest.newBuilder()
-            .uri(URI.create(uploadUrl))
-            .header("Authorization", "Bearer $idToken")
-            .header("Content-Type", mimeType)
-            .timeout(Duration.ofSeconds(60))
-            .POST(HttpRequest.BodyPublishers.ofByteArray(fileBytes))
-            .build()
-        val resp = httpClient.send(req, HttpResponse.BodyHandlers.ofString(Charsets.UTF_8))
-        if (resp.statusCode() !in 200..299)
-            throw Exception("Storage yükleme başarısız (${resp.statusCode()}): ${resp.body()}")
-        val body  = resp.body()
+        val resp = com.furcord.platform.PlatformHttp.send(
+            "POST", uploadUrl,
+            mapOf("Authorization" to "Bearer $idToken", "Content-Type" to mimeType),
+            fileBytes, connectTimeoutSec = 15, timeoutSec = 60,
+        )
+        val respText = resp.text()
+        if (resp.statusCode !in 200..299)
+            throw Exception("Storage yükleme başarısız (${resp.statusCode}): $respText")
+        val body  = respText
         val token = Regex(""""downloadTokens"\s*:\s*"([^"]+)"""").find(body)
             ?.groupValues?.get(1) ?: throw Exception("downloadTokens bulunamadı")
         val name  = Regex(""""name"\s*:\s*"([^"]+)"""").find(body)
@@ -1752,17 +1856,11 @@ object FirestoreClient {
         idToken: String,
         timeoutSec: Long = 15,
     ): Pair<Int, String> {
-        val builder = HttpRequest.newBuilder()
-            .uri(URI.create(url))
-            .header("Authorization", "Bearer $idToken")
-            .timeout(Duration.ofSeconds(timeoutSec))
-        if (body != null) {
-            builder.header("Content-Type", "application/json")
-            builder.method(method, HttpRequest.BodyPublishers.ofString(body, Charsets.UTF_8))
-        } else {
-            builder.method(method, HttpRequest.BodyPublishers.noBody())
-        }
-        val response = httpClient.send(builder.build(), HttpResponse.BodyHandlers.ofString(Charsets.UTF_8))
-        return response.statusCode() to response.body()
+        val headers = mutableMapOf("Authorization" to "Bearer $idToken")
+        if (body != null) headers["Content-Type"] = "application/json"
+        val response = com.furcord.platform.PlatformHttp.send(
+            method, url, headers, body?.toByteArray(Charsets.UTF_8), connectTimeoutSec = 15, timeoutSec = timeoutSec,
+        )
+        return response.statusCode to response.text()
     }
 }

@@ -36,7 +36,7 @@ import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.pointerHoverIcon
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.res.loadImageBitmap
+import com.furcord.platform.decodeImageBitmap
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -67,11 +67,14 @@ fun MediaTrimDialog(
     onSaved: (File) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
+    val mobile = LocalIsMobile.current
     val ext = file.extension.lowercase()
     val videoExt = ext in DownloadManager.TRIM_VIDEO_EXT
 
     // Bu pencereye ait geçici klasör (küçük resimler, önizleme kareleri, yarım çıktı)
-    val tempDir = remember { Files.createTempDirectory("furcord-trim").toFile().apply { deleteOnExit() } }
+    val tempDir = remember {
+        File(com.furcord.platform.appDataDir(), ".furcord/trim_tmp_${System.nanoTime()}").apply { mkdirs() }
+    }
 
     var status   by remember { mutableStateOf("Hazırlanıyor…") }
     var loadErr  by remember { mutableStateOf<String?>(null) }
@@ -97,7 +100,6 @@ fun MediaTrimDialog(
     var saveJob   by remember { mutableStateOf<Job?>(null) }
 
     val ready = duration > 0.0 && loadErr == null
-    val ffmpeg = DownloadManager.ffmpegExe.absolutePath
 
     fun setStart(v: Double, fromText: Boolean = false) {
         start = v.coerceIn(0.0, (end - MIN_LEN).coerceAtLeast(0.0))
@@ -121,35 +123,35 @@ fun MediaTrimDialog(
         }
     }
 
-    // 1) ffmpeg'i hazırla → 2) süreyi oku → 3) film şeridi / dalga formu
+    // 1) Medya motorunu hazırla → 2) süreyi oku → 3) film şeridi / dalga formu
     LaunchedEffect(file) {
-        val err = DownloadManager.ensureFfmpeg { status = it }
+        val err = com.furcord.platform.PlatformMedia.ensureTrimReady { status = it }
         if (err != null) { loadErr = err; return@LaunchedEffect }
         status = "Dosya inceleniyor…"
-        val info = probe(ffmpeg, file)
-        if (info == null || info.duration <= 0.0) {
+        val info = com.furcord.platform.PlatformMedia.probe(file)
+        if (info == null || info.durationSec <= 0.0) {
             loadErr = "Dosyanın süresi okunamadı. Dosya bozuk ya da desteklenmiyor olabilir."
             return@LaunchedEffect
         }
-        if (info.duration < MIN_LEN + 0.1) {
+        if (info.durationSec < MIN_LEN + 0.1) {
             loadErr = "Dosya kırpılamayacak kadar kısa."
             return@LaunchedEffect
         }
-        duration = info.duration
+        duration = info.durationSec
         hasVideo = videoExt && info.hasVideo
-        start = 0.0; end = info.duration
-        startText = formatTime(0.0, info.duration); endText = formatTime(info.duration, info.duration)
+        start = 0.0; end = info.durationSec
+        startText = formatTime(0.0, info.durationSec); endText = formatTime(info.durationSec, info.durationSec)
         previewTime = 0.0
 
         if (hasVideo) {
             frames.clear(); repeat(FILM_FRAMES) { frames.add(null) }
             for (i in 0 until FILM_FRAMES) {
-                val t = info.duration * (i + 0.5) / FILM_FRAMES
+                val t = info.durationSec * (i + 0.5) / FILM_FRAMES
                 val out = File(tempDir, "thumb_$i.jpg")
-                frames[i] = grabFrame(ffmpeg, file, t, out, 160)
+                frames[i] = com.furcord.platform.PlatformMedia.grabFrame(file, t, out, 160)
             }
         } else {
-            peaks = computePeaks(ffmpeg, file, info.duration)
+            peaks = com.furcord.platform.PlatformMedia.computePeaks(file, info.durationSec, PEAK_COUNT)
         }
     }
 
@@ -158,7 +160,7 @@ fun MediaTrimDialog(
         if (!hasVideo || !ready) return@LaunchedEffect
         delay(150)
         val out = File(tempDir, "preview.jpg")
-        grabFrame(ffmpeg, file, previewTime.coerceAtMost((duration - 0.05).coerceAtLeast(0.0)), out, 640)
+        com.furcord.platform.PlatformMedia.grabFrame(file, previewTime.coerceAtMost((duration - 0.05).coerceAtLeast(0.0)), out, 640)
             ?.let { preview = it }
     }
 
@@ -176,11 +178,16 @@ fun MediaTrimDialog(
             val target = if (overwrite) file else trimmedName(file)
             val tmpOut = File(tempDir, "out_${System.nanoTime()}.${file.extension}")
             val err = try {
-                runTrim(ffmpeg, file, tmpOut, start, end) { saveProg = it }
+                com.furcord.platform.PlatformMedia.trim(file, tmpOut, start, end) { saveProg = it }
                     ?: withContext(Dispatchers.IO) {
                         try {
-                            Files.move(tmpOut.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
+                            if (overwrite && target.exists()) target.delete()
+                            if (!tmpOut.renameTo(target)) {
+                                tmpOut.copyTo(target, overwrite = true)
+                                tmpOut.delete()
+                            }
                             target.setLastModified(System.currentTimeMillis())
+                            runCatching { com.furcord.platform.PlatformMedia.exportToPublicDownloads(target) }
                             null
                         } catch (e: Exception) {
                             if (overwrite) "Orijinal dosya değiştirilemedi. Dosya başka bir programda açık olabilir."
@@ -208,8 +215,8 @@ fun MediaTrimDialog(
     ) {
         Column(
             Modifier
-                .width(820.dp)
-                .heightIn(max = 720.dp)
+                .then(if (mobile) Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 16.dp) else Modifier.width(820.dp))
+                .heightIn(max = if (mobile) 680.dp else 720.dp)
                 .clip(RoundedCornerShape(Radius.Large))
                 .background(AppColors.BgSidebar)
                 .onPreviewKeyEvent { e ->
@@ -220,8 +227,8 @@ fun MediaTrimDialog(
                 }
                 .focusRequester(rootFocus)
                 .focusable()
-                .padding(24.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
+                .padding(if (mobile) 16.dp else 24.dp),
+            verticalArrangement = Arrangement.spacedBy(if (mobile) 12.dp else 16.dp),
         ) {
             // ── Başlık ───────────────────────────────────────────────────────
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -306,24 +313,24 @@ fun MediaTrimDialog(
             }
 
             // ── Başlangıç / bitiş alanları + süre ─────────────────────────────
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                TimeField("Başlangıç", startText, startErr, enabled = !saving, modifier = Modifier.width(150.dp)) { txt ->
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(if (mobile) 8.dp else 12.dp)) {
+                TimeField("Başlangıç", startText, startErr, enabled = !saving, modifier = if (mobile) Modifier.weight(1f) else Modifier.width(150.dp)) { txt ->
                     startText = txt
                     val v = parseTime(txt)
                     startErr = v == null || v < 0.0 || v > end - MIN_LEN
                     if (!startErr) setStart(v!!, fromText = true)
                 }
-                TimeField("Bitiş", endText, endErr, enabled = !saving, modifier = Modifier.width(150.dp)) { txt ->
+                TimeField("Bitiş", endText, endErr, enabled = !saving, modifier = if (mobile) Modifier.weight(1f) else Modifier.width(150.dp)) { txt ->
                     endText = txt
                     val v = parseTime(txt)
                     endErr = v == null || v > duration + 0.001 || v < start + MIN_LEN
                     if (!endErr) setEnd(v!!.coerceAtMost(duration), fromText = true)
                 }
-                Spacer(Modifier.weight(1f))
+                if (!mobile) Spacer(Modifier.weight(1f))
                 Column(horizontalAlignment = Alignment.End) {
                     Text("Seçili süre", fontSize = 11.sp, color = AppColors.TextMuted)
                     Text(
-                        formatTime(end - start, duration), fontSize = 18.sp,
+                        formatTime(end - start, duration), fontSize = if (mobile) 15.sp else 18.sp,
                         fontWeight = FontWeight.Bold, color = AppColors.TextPrimary,
                     )
                 }
@@ -419,7 +426,7 @@ private fun Timeline(
             .height(if (hasVideo) 56.dp else 72.dp)
             .clip(RoundedCornerShape(Radius.Small))
             .background(AppColors.BgDeepest)
-            .pointerHoverIcon(if (enabled) PointerIcon(java.awt.Cursor(java.awt.Cursor.E_RESIZE_CURSOR)) else PointerIcon.Default)
+            .pointerHoverIcon(if (enabled) com.furcord.platform.resizeHorizontalPointerIcon() else PointerIcon.Default)
             .pointerInput(duration, enabled) {
                 if (!enabled || duration <= 0.0) return@pointerInput
                 awaitEachGesture {
@@ -572,9 +579,6 @@ private fun parseTime(text: String): Double? {
     return total
 }
 
-private fun ffTime(sec: Double) = String.format(Locale.ROOT, "%.3f", sec.coerceAtLeast(0.0))
-
-/** "<ad> (kırpılmış).<uzantı>" — varsa "(kırpılmış 2)" ... */
 private fun trimmedName(src: File): File {
     val dir = src.parentFile
     val base = src.nameWithoutExtension
@@ -583,190 +587,4 @@ private fun trimmedName(src: File): File {
     var i = 2
     while (f.exists()) { f = File(dir, "$base (kırpılmış $i)$ext"); i++ }
     return f
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// ffmpeg yardımcıları
-// ─────────────────────────────────────────────────────────────────────────────
-
-/**
- * ffmpeg'i argüman listesiyle başlatır, [block] ile çıktıyı işler.
- * Coroutine iptal edilirse süreç hemen öldürülür (bloklu okumalar da böylece çözülür).
- */
-private suspend fun <T> runProcess(
-    cmd: List<String>,
-    configure: (ProcessBuilder) -> Unit = {},
-    block: (Process) -> T,
-): T = withContext(Dispatchers.IO) {
-    val pb = ProcessBuilder(cmd)
-    configure(pb)
-    val p = pb.start()
-    val killer = launch(start = CoroutineStart.UNDISPATCHED) {
-        try { awaitCancellation() } finally { if (p.isAlive) p.destroyForcibly() }
-    }
-    try {
-        val r = runInterruptible { block(p) }
-        ensureActive()
-        r
-    } finally {
-        killer.cancel()
-        if (p.isAlive) p.destroyForcibly()
-    }
-}
-
-private class ProbeInfo(val duration: Double, val hasVideo: Boolean)
-
-/** `ffmpeg -hide_banner -i dosya` stderr çıktısından süreyi ve video akışını okur. */
-private suspend fun probe(ffmpeg: String, file: File): ProbeInfo? = runCatching {
-    val text = runProcess(
-        listOf(ffmpeg, "-hide_banner", "-nostdin", "-i", file.absolutePath),
-        configure = { it.redirectErrorStream(true) },
-    ) { p -> p.inputStream.bufferedReader(Charsets.UTF_8).readText().also { p.waitFor() } }
-    val m = Regex("""Duration:\s*(\d+):(\d{2}):(\d{2}(?:\.\d+)?)""").find(text) ?: return@runCatching null
-    val d = m.groupValues[1].toInt() * 3600 + m.groupValues[2].toInt() * 60 + m.groupValues[3].toDouble()
-    val hasVideo = text.lineSequence().any { it.contains("Stream #") && it.contains("Video:") && !it.contains("attached pic") }
-    ProbeInfo(d, hasVideo)
-}.getOrElse { if (it is CancellationException) throw it else null }
-
-/** Tek kare yakalar (hızlı arama için -ss girişten önce), küçültüp JPEG olarak okur. */
-private suspend fun grabFrame(ffmpeg: String, file: File, t: Double, out: File, width: Int): ImageBitmap? = runCatching {
-    out.delete()
-    val code = runProcess(
-        listOf(
-            ffmpeg, "-hide_banner", "-nostdin", "-loglevel", "error",
-            "-ss", ffTime(t), "-i", file.absolutePath,
-            "-frames:v", "1", "-an", "-sn", "-vf", "scale=$width:-2", "-q:v", "4", "-y", out.absolutePath,
-        ),
-        configure = { it.redirectOutput(ProcessBuilder.Redirect.DISCARD).redirectError(ProcessBuilder.Redirect.DISCARD) },
-    ) { p -> p.waitFor() }
-    if (code != 0 || !out.exists()) return@runCatching null
-    withContext(Dispatchers.IO) { out.inputStream().buffered().use { loadImageBitmap(it) } }
-}.getOrElse { if (it is CancellationException) throw it else null }
-
-/** Sesi mono 8 kHz s16le PCM olarak stdout'tan okuyup [PEAK_COUNT] tepe değeri (0..1) hesaplar. */
-private suspend fun computePeaks(ffmpeg: String, file: File, duration: Double): FloatArray? = runCatching {
-    val expected = (duration * 8000).toLong().coerceAtLeast(1)
-    val peaks = FloatArray(PEAK_COUNT)
-    runProcess(
-        listOf(
-            ffmpeg, "-hide_banner", "-nostdin", "-loglevel", "error", "-i", file.absolutePath,
-            "-vn", "-ac", "1", "-ar", "8000", "-f", "s16le", "-",
-        ),
-        configure = { it.redirectError(ProcessBuilder.Redirect.DISCARD) },
-    ) { p ->
-        val input = p.inputStream.buffered(64 * 1024)
-        val buf = ByteArray(32 * 1024)
-        var sample = 0L
-        var carry = -1
-        while (true) {
-            val n = input.read(buf)
-            if (n < 0) break
-            var i = 0
-            if (carry >= 0 && n > 0) {
-                val v = (buf[0].toInt() shl 8) or (carry and 0xFF)
-                val idx = ((sample * PEAK_COUNT) / expected).toInt().coerceIn(0, PEAK_COUNT - 1)
-                val a = abs(v.toShort().toInt()) / 32768f
-                if (a > peaks[idx]) peaks[idx] = a
-                sample++; carry = -1; i = 1
-            }
-            while (i + 1 < n) {
-                val v = ((buf[i + 1].toInt() shl 8) or (buf[i].toInt() and 0xFF)).toShort().toInt()
-                val idx = ((sample * PEAK_COUNT) / expected).toInt().coerceIn(0, PEAK_COUNT - 1)
-                val a = abs(v) / 32768f
-                if (a > peaks[idx]) peaks[idx] = a
-                sample++; i += 2
-            }
-            if (i < n) carry = buf[i].toInt()
-        }
-        p.waitFor()
-    }
-    // Normalize: en yüksek tepe 1.0 olsun (sessiz kayıtlar da okunur görünsün)
-    val max = peaks.maxOrNull()?.takeIf { it > 0f } ?: 1f
-    for (i in peaks.indices) peaks[i] = (peaks[i] / max).coerceIn(0f, 1f)
-    peaks
-}.getOrElse { if (it is CancellationException) throw it else null }
-
-/** Çıktı uzantısına göre kodlayıcı argümanları (kare doğruluğunda kesim için yeniden kodlama). */
-private fun codecArgs(ext: String): List<String> = when (ext) {
-    "mp4", "mov" -> listOf(
-        "-map", "0:v:0?", "-map", "0:a?",
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
-        "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart",
-    )
-    "mkv" -> listOf(
-        "-map", "0:v:0?", "-map", "0:a?",
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
-        "-c:a", "aac", "-b:a", "192k",
-    )
-    "webm" -> listOf(
-        "-map", "0:v:0?", "-map", "0:a?",
-        "-c:v", "libvpx-vp9", "-crf", "32", "-b:v", "0", "-deadline", "realtime", "-cpu-used", "8", "-row-mt", "1",
-        "-c:a", "libopus", "-b:a", "128k",
-    )
-    "mp3"  -> listOf("-map", "0:a:0", "-vn", "-c:a", "libmp3lame", "-q:a", "2")
-    "m4a"  -> listOf("-map", "0:a:0", "-vn", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart")
-    "wav"  -> listOf("-map", "0:a:0", "-vn", "-c:a", "pcm_s16le")
-    "ogg"  -> listOf("-map", "0:a:0", "-vn", "-c:a", "libvorbis", "-q:a", "5")
-    "opus" -> listOf("-map", "0:a:0", "-vn", "-c:a", "libopus", "-b:a", "128k")
-    "flac" -> listOf("-map", "0:a:0", "-vn", "-c:a", "flac")
-    else   -> emptyList()
-}
-
-/**
- * [start]–[end] aralığını [out] dosyasına yeniden kodlayarak keser.
- * İlerlemeyi `-progress pipe:1` çıktısından okur. Başarıda null, hatada mesaj döner.
- * İptal edilirse süreç öldürülür (yarım dosyayı çağıran siler).
- */
-private suspend fun runTrim(
-    ffmpeg: String,
-    input: File,
-    out: File,
-    start: Double,
-    end: Double,
-    onProgress: (Float) -> Unit,
-): String? {
-    val len = (end - start).coerceAtLeast(0.001)
-    val cmd = buildList {
-        addAll(listOf(ffmpeg, "-hide_banner", "-nostdin", "-loglevel", "error", "-y"))
-        addAll(listOf("-ss", ffTime(start), "-to", ffTime(end), "-i", input.absolutePath))
-        addAll(listOf("-map_metadata", "0"))
-        addAll(codecArgs(input.extension.lowercase()))
-        addAll(listOf("-progress", "pipe:1", "-nostats", out.absolutePath))
-    }
-    val errLines = ArrayDeque<String>()
-    val code = try {
-        runProcess(cmd) { p ->
-            // stderr'i ayrı iş parçacığında boşalt (dolarsa ffmpeg kilitlenir)
-            val errThread = Thread {
-                runCatching {
-                    p.errorStream.bufferedReader(Charsets.UTF_8).forEachLine { line ->
-                        if (line.isNotBlank()) synchronized(errLines) {
-                            errLines.addLast(line); if (errLines.size > 6) errLines.removeFirst()
-                        }
-                    }
-                }
-            }.apply { isDaemon = true; start() }
-            p.inputStream.bufferedReader(Charsets.UTF_8).forEachLine { line ->
-                val us = when {
-                    line.startsWith("out_time_us=") -> line.substringAfter('=').toLongOrNull()
-                    line.startsWith("out_time_ms=") -> line.substringAfter('=').toLongOrNull()   // ffmpeg burada da µs yazar
-                    else -> null
-                }
-                if (us != null && us >= 0) onProgress((us / 1_000_000.0 / len).toFloat().coerceIn(0f, 1f))
-                if (line == "progress=end") onProgress(1f)
-            }
-            val c = p.waitFor()
-            errThread.join(2000)
-            c
-        }
-    } catch (e: CancellationException) {
-        throw e
-    } catch (e: Exception) {
-        return "ffmpeg çalıştırılamadı: ${e.message}"
-    }
-    if (code != 0 || !out.exists() || out.length() == 0L) {
-        val last = synchronized(errLines) { errLines.lastOrNull() }
-        return "Kırpma başarısız" + (last?.let { ": $it" } ?: ".")
-    }
-    return null
 }

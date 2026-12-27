@@ -44,7 +44,7 @@ private val InputBg   = Color(0xFF383A40)
 private val QuoteBg   = Color(0xFF1A1B1E)
 
 // DM resim önbelleği (~/.furcord/img_cache/ ile ortak)
-private val dmImgCacheDir = java.io.File(System.getProperty("user.home"), ".furcord/img_cache")
+private val dmImgCacheDir = java.io.File(com.furcord.platform.appDataDir(), ".furcord/img_cache")
     .also { it.mkdirs() }
 
 @Composable
@@ -239,8 +239,7 @@ fun DmChatScreen(
                                 text    = { Text("📋 Kopyala") },
                                 onClick = {
                                     showMenu = false
-                                    val cb = java.awt.Toolkit.getDefaultToolkit().systemClipboard
-                                    cb.setContents(java.awt.datatransfer.StringSelection(msg.text), null)
+                                    com.furcord.platform.copyToClipboard(msg.text)
                                 },
                             )
                         }

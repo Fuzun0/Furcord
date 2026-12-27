@@ -11,6 +11,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.PersonAdd
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material3.*
@@ -70,6 +71,8 @@ fun ServerLobbyScreen(
 
 ) {
     val scope = rememberCoroutineScope()
+    val isMobile = LocalIsMobile.current
+    val compact  = LocalIsCompact.current
     // rememberUpdatedState: coroutine içinden her iterásyonda güncel değeri okur
     val latestFocused by rememberUpdatedState(isWindowFocused)
 
@@ -79,6 +82,9 @@ fun ServerLobbyScreen(
     var showPatchNotes    by remember { mutableStateOf(false) }
 
     var recentServers    by remember { mutableStateOf(RecentServers.load()) }
+    // Liste başka cihazdan (bulut eşitlemesi) değişince yenile
+    val recentVersion by RecentServers.version.collectAsState()
+    LaunchedEffect(recentVersion) { recentServers = RecentServers.load() }
     var reconnectLoading by remember { mutableStateOf<String?>(null) }
     // Sunucu ID → görsel URL önbelleği (reaktif — UI otomatik güncellenir)
     val serverImages  = ServerIcons.urls
@@ -245,7 +251,7 @@ fun ServerLobbyScreen(
                 .fillMaxWidth()
                 .height(56.dp)
                 .background(SURFACE)
-                .padding(horizontal = 24.dp),
+                .padding(horizontal = if (compact) 16.dp else 24.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
@@ -275,8 +281,15 @@ fun ServerLobbyScreen(
             }
             Spacer(Modifier.weight(1f))
 
+            // Mobil: arkadaş ekle (indirme/profil/bildirim ayrı sekmelerde)
+            if (isMobile) {
+                IconButton(onClick = { showAddFriend = true }, modifier = Modifier.size(48.dp)) {
+                    Icon(Icons.Default.PersonAdd, "Arkadaş ekle", tint = TEXT2)
+                }
+                MobileBellButton()
+            }
             //mp4 / mp3 indirme butonu
-            IconButton(
+            if (!isMobile) IconButton(
                 onClick = onOpenDownloader,
                 modifier = Modifier
                     .size(36.dp)
@@ -287,7 +300,7 @@ fun ServerLobbyScreen(
             }
 
             // Profil butonu
-            Row(
+            if (!isMobile) Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier
@@ -317,7 +330,7 @@ fun ServerLobbyScreen(
                 }
             }
             // Bildirim çanı
-            NotificationBell(
+            if (!isMobile) NotificationBell(
                 currentUser  = currentUser,
                 hasUpdate    = hasUpdate,
                 onOpenServer = { sid: String, sname: String -> onJoinServer(sid, sname) },
@@ -338,8 +351,8 @@ fun ServerLobbyScreen(
         // ── Body: sol sosyal panel + orta eylemler + sağ sunucular ──────────
         Row(modifier = Modifier.fillMaxSize()) {
 
-            // ── Sol panel — Arkadaşlar & Mesajlar ────────────────────────────
-            Column(
+            // ── Sol panel — Arkadaşlar & Mesajlar (telefonda "Mesajlar" sekmesinde) ──
+            if (!compact) Column(
                 modifier = Modifier
                     .width(260.dp)
                     .fillMaxHeight()
@@ -494,13 +507,13 @@ fun ServerLobbyScreen(
 
                 }
             }
-            Box(Modifier.width(1.dp).fillMaxHeight().background(OUTLINE))
+            if (!compact) Box(Modifier.width(1.dp).fillMaxHeight().background(OUTLINE))
             // ── Orta panel — sunucularım ─────────────────────────────────────
             Column(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxHeight()
-                    .padding(horizontal = 32.dp, vertical = 28.dp),
+                    .padding(horizontal = if (compact) 16.dp else 32.dp, vertical = if (compact) 16.dp else 28.dp),
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
@@ -515,7 +528,7 @@ fun ServerLobbyScreen(
                         shape = RoundedCornerShape(Radius.Medium),
                         colors = ButtonDefaults.buttonColors(containerColor = ACCENT),
                         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 0.dp),
-                        modifier = Modifier.height(40.dp),
+                        modifier = Modifier.height(if (isMobile) 48.dp else 40.dp),
                     ) {
                         Icon(Icons.Default.Add, null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
@@ -573,10 +586,9 @@ fun ServerLobbyScreen(
                                         try {
                                             FirestoreClient.deleteServer(sid, currentUser.idToken)
                                         } catch (_: Exception) {}
-                                        // Yerel listeden de çıkar
-                                        val updated = RecentServers.load().filter { it.first != sid }
-                                        val file = java.io.File(System.getProperty("user.home"), ".furcord_servers")
-                                        runCatching { file.writeText(updated.joinToString("\n") { "${it.first}\t${it.second}" }) }
+                                        // Yerel listeden (ve buluttaki listeden) de çıkar
+                                        RecentServers.remove(sid)
+                                        val updated = RecentServers.load()
                                         recentServers = updated
                                         deletingServerId = null
                                     }
@@ -612,11 +624,24 @@ private fun RecentServerRow(
     onReconnect: () -> Unit,
     onDelete: () -> Unit,
 ) {
+    val mobile = LocalIsMobile.current
+    var confirmDelete by remember { mutableStateOf(false) }
+    if (confirmDelete) {
+        AlertDialog(
+            onDismissRequest = { confirmDelete = false },
+            containerColor = AppColors.BgSidebar,
+            title = { Text("Sunucuyu sil", color = AppColors.TextPrimary, fontWeight = FontWeight.Bold) },
+            text = { Text("\"$sname\" silinecek (sahibi sensen sunucu herkes için kalkar). Emin misin?", color = AppColors.TextSecondary, fontSize = 15.sp) },
+            confirmButton = { TextButton(onClick = { confirmDelete = false; onDelete() }) { Text("Sil", color = AppColors.Danger) } },
+            dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text("Vazgeç") } },
+        )
+    }
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .clickable(enabled = !anyLoading, onClick = onReconnect)
-            .padding(horizontal = 16.dp, vertical = 8.dp),
+            .padding(horizontal = 16.dp, vertical = if (mobile) 12.dp else 8.dp)
+            .then(if (mobile) Modifier.heightIn(min = 48.dp) else Modifier),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
@@ -632,8 +657,10 @@ private fun RecentServerRow(
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
-        // Bağlan butonu
-        if (isLoading) {
+        // Bağlan butonu (mobilde satırın kendisine dokunmak yeter)
+        if (mobile && !isLoading) {
+            // boş: satır tıklanabilir
+        } else if (isLoading) {
             CircularProgressIndicator(
                 modifier = Modifier.size(18.dp),
                 strokeWidth = 2.dp,
@@ -667,10 +694,11 @@ private fun RecentServerRow(
                 modifier = Modifier
                     .clip(RoundedCornerShape(6.dp))
                     .background(if (!anyLoading) AppColors.Danger.copy(alpha = 0.15f) else OUTLINE)
-                    .clickable(enabled = !anyLoading, onClick = onDelete)
-                    .padding(horizontal = 8.dp, vertical = 5.dp),
+                    .clickable(enabled = !anyLoading, onClick = { if (mobile) confirmDelete = true else onDelete() })
+                    .then(if (mobile) Modifier.size(44.dp) else Modifier.padding(horizontal = 8.dp, vertical = 5.dp)),
+                contentAlignment = Alignment.Center,
             ) {
-                Icon(Icons.Outlined.Delete, "Sil", tint = AppColors.Danger, modifier = Modifier.size(14.dp))
+                Icon(Icons.Outlined.Delete, "Sil", tint = AppColors.Danger, modifier = Modifier.size(if (mobile) 20.dp else 14.dp))
             }
         }
     }

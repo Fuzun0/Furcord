@@ -1,6 +1,7 @@
 package com.furcord.auth
 
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.net.HttpURLConnection
@@ -12,13 +13,13 @@ private const val BASE        = "https://identitytoolkit.googleapis.com/v1/accou
 private const val REFRESH_URL = "https://securetoken.googleapis.com/v1/token"
 
 // Token stored in user's home directory so sessions survive restarts
-private val TOKEN_FILE   = File(System.getProperty("user.home"), ".furcord_token")
+private val TOKEN_FILE   = File(com.furcord.platform.appDataDir(), ".furcord_token")
 // Profil (displayName + photoURL) ayrı dosyada sakla — token'dan bağımsız
-private val PROFILE_FILE = File(System.getProperty("user.home"), ".furcord_profile")
+private val PROFILE_FILE = File(com.furcord.platform.appDataDir(), ".furcord_profile")
 // Nickname dosyası — eşsiz kullanıcı adı
-private val NICKNAME_FILE = File(System.getProperty("user.home"), ".furcord_nickname")
+private val NICKNAME_FILE = File(com.furcord.platform.appDataDir(), ".furcord_nickname")
 // Oturum: uid\temail\trefreshToken — idToken yenileme için
-private val SESSION_FILE = File(System.getProperty("user.home"), ".furcord_session")
+private val SESSION_FILE = File(com.furcord.platform.appDataDir(), ".furcord_session")
 
 // ── Public data types ─────────────────────────────────────────────────────────
 
@@ -151,6 +152,8 @@ object FirebaseAuth {
                 saveToken(user.idToken)
                 if (refreshToken.isNotEmpty()) saveSession(user.uid, user.email, refreshToken)
                 AuthResult.Success(user)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (e: Throwable) {
                 val msg = when {
                     e.message?.contains("Client ID eksik") == true ||
@@ -283,9 +286,18 @@ object FirebaseAuth {
         NICKNAME_FILE.takeIf { it.exists() }?.readText()?.trim() ?: ""
     } catch (_: Exception) { "" }
 
+    /**
+     * Furcord ID hesaba aittir (Firestore users/{uid}.furcordId); cihaz başına üretilmez.
+     * Başka cihazda (masaüstü/mobil) oluşturulmuş ID buluttan gelince yerel dosyaya yazılır.
+     */
+    fun setFurcordId(uid: String, id: String) {
+        if (id.isBlank()) return
+        try { File(com.furcord.platform.appDataDir(), ".furcord_id_$uid").writeText(id.trim()) } catch (_: Exception) {}
+    }
+
     /** Yerel furcordId dosyası — yoksa üretir ve kaydeder. */
     fun getOrCreateFurcordId(uid: String): String {
-        val idFile = File(System.getProperty("user.home"), ".furcord_id_$uid")
+        val idFile = File(com.furcord.platform.appDataDir(), ".furcord_id_$uid")
         if (idFile.exists()) return idFile.readText().trim()
         val chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
         val id    = (1..8).map { chars[java.security.SecureRandom().nextInt(chars.length)] }.joinToString("")
@@ -313,7 +325,71 @@ private class FirebaseException(val code: String) : Exception(code)
  * Format: her satır `serverId\tserverName`.
  */
 object RecentServers {
-    private val file = File(System.getProperty("user.home"), ".furcord_servers")
+    private val file = File(com.furcord.platform.appDataDir(), ".furcord_servers")
+
+    // ── Bulut eşitleme (masaüstü ↔ mobil): liste users/{uid}.joinedServers alanında tutulur ──
+    @Volatile private var cloudUid: String? = null
+    @Volatile private var cloudToken: String = ""
+    private val cloudScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + Dispatchers.IO)
+    private var pushJob: kotlinx.coroutines.Job? = null
+    private val pushLock = Any()
+
+    /** Liste her değiştiğinde (bulut kaydı dahil) artar — UI yeniden yüklemek için izleyebilir. */
+    val version = kotlinx.coroutines.flow.MutableStateFlow(0)
+
+    /** Token yenilenince çağrılır (bulut yazmaları güncel token'la yapılsın). */
+    fun updateToken(idToken: String) { if (idToken.isNotBlank()) cloudToken = idToken }
+
+    /**
+     * Girişte bir kez çağrılır. [remote] = Firestore'daki liste (null: alan hiç yazılmamış).
+     *  - Bu cihazda bu hesapla ilk eşitleme: bulut + yereldeki eksikler birleştirilir (veri kaybolmaz).
+     *  - Sonrakiler: bulut esas alınır (başka cihazda silinen/eklenen sunucular buraya da yansır).
+     *  - Yerel liste başka bir hesaba aitse taşınmaz.
+     */
+    fun syncWithCloud(uid: String, idToken: String, remote: List<Pair<String, String>>?) {
+        cloudUid = uid
+        updateToken(idToken)
+        val owner      = AppPrefs.get("recentServersOwner")
+        val sameOwner  = owner.isEmpty() || owner == uid
+        val firstSync  = AppPrefs.get("recentServersSynced_$uid") != "1"
+        val local      = if (sameOwner) load() else emptyList()
+        val merged = when {
+            remote == null -> local
+            firstSync      -> remote + local.filter { l -> remote.none { it.first == l.first } }
+            else           -> remote
+        }.distinctBy { it.first }.take(MAX)
+        write(merged)
+        AppPrefs.set("recentServersOwner", uid)
+        AppPrefs.set("recentServersSynced_$uid", "1")
+        if (merged != remote) schedulePush(immediate = true)
+    }
+
+    /** Çıkışta: bulut bağlantısını kes (yerel liste sonraki girişte sahibine göre ele alınır). */
+    fun unbindCloud() {
+        synchronized(pushLock) { pushJob?.cancel(); pushJob = null }
+        cloudUid = null
+        cloudToken = ""
+    }
+
+    private fun schedulePush(immediate: Boolean = false) {
+        val uid = cloudUid ?: return
+        synchronized(pushLock) {
+            pushJob?.cancel()
+            pushJob = cloudScope.launch {
+                if (!immediate) kotlinx.coroutines.delay(1_500)   // art arda değişiklikleri tek yazmada topla
+                val token = cloudToken.ifBlank { return@launch }
+                if (cloudUid != uid) return@launch
+                com.furcord.auth.FirestoreClient.saveJoinedServers(uid, load(), token)
+            }
+        }
+    }
+
+    private fun write(list: List<Pair<String, String>>) {
+        try { file.writeText(list.take(MAX).joinToString("\n") { "${it.first}\t${it.second}" }) } catch (_: Exception) {}
+        version.value++
+    }
+
+    private const val MAX = 10
 
     /** En son girilen sunucuları döndürür (en yenisi başta, max 10). */
     fun load(): List<Pair<String, String>> = try {
@@ -325,30 +401,38 @@ object RecentServers {
     } catch (_: Exception) { emptyList() }
 
     /** Sunucuyu listenin başına ekler (zaten varsa taşır). Kullanıcı manuel girdiğinde kullan. */
-    fun save(serverId: String, serverName: String) = try {
-        val updated = listOf(serverId to serverName) + load().filter { it.first != serverId }
-        file.writeText(updated.take(10).joinToString("\n") { "${it.first}\t${it.second}" })
-    } catch (_: Exception) {}
+    fun save(serverId: String, serverName: String) {
+        val before  = load()
+        val updated = listOf(serverId to serverName) + before.filter { it.first != serverId }
+        if (updated.take(MAX) == before) return
+        write(updated)
+        schedulePush()
+    }
 
-    /** Sunucuyu listeden çıkarır (ör. sunucudan atılınca). */
-    fun remove(serverId: String) = try {
-        file.writeText(load().filter { it.first != serverId }.joinToString("\n") { "${it.first}\t${it.second}" })
-    } catch (_: Exception) {}
+    /** Sunucuyu listeden çıkarır (ör. sunucudan atılınca / silinince). */
+    fun remove(serverId: String) {
+        val before = load()
+        if (before.none { it.first == serverId }) return
+        write(before.filter { it.first != serverId })
+        schedulePush()
+    }
 
     /**
      * Sunucuyu sadece listede yoksa **sona** ekler; zaten varsa sırayı değiştirmez.
      * Firestore'dan toplu senkronize ederken kullanılır — kullanıcının kronolojik sırasını bozmaz.
      */
     fun addIfAbsent(serverId: String, serverName: String) {
-        try {
-            val existing = load()
-            if (existing.none { it.first == serverId }) {
-                val updated = existing + (serverId to serverName)
-                file.writeText(updated.take(10).joinToString("\n") { "${it.first}\t${it.second}" })
-            }
-        } catch (_: Exception) {}
+        val existing = load()
+        if (existing.none { it.first == serverId } && existing.size < MAX) {
+            write(existing + (serverId to serverName))
+            schedulePush()
+        }
     }
 
     /** Tüm sunucu geçmişini yerel dosyadan siler (sıfırlama sonrası kullanılır). */
-    fun clear() = try { file.delete() } catch (_: Exception) {}
+    fun clear() {
+        try { file.delete() } catch (_: Exception) {}
+        version.value++
+        schedulePush()
+    }
 }

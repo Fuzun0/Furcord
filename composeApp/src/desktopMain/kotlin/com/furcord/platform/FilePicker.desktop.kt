@@ -43,3 +43,17 @@ actual fun pickImageAsBase64(): String? {
         Base64.getEncoder().encodeToString(baos.toByteArray())
     } catch (_: Exception) { null }
 }
+actual suspend fun pickFile(title: String, kind: PickKind): File? {
+    val dialog = FileDialog(null as Frame?, title, FileDialog.LOAD)
+    when (kind) {
+        PickKind.Image -> dialog.file = "*.jpg;*.jpeg;*.png;*.webp"
+        PickKind.Audio -> dialog.setFilenameFilter { _, n ->
+            n.lowercase().substringAfterLast('.') in setOf("wav", "mp3", "ogg", "m4a", "flac", "aac", "opus", "aiff", "au")
+        }
+        PickKind.Any -> {}
+    }
+    dialog.isVisible = true
+    val dir = dialog.directory ?: return null
+    val name = dialog.file ?: return null
+    return File(dir, name)
+}

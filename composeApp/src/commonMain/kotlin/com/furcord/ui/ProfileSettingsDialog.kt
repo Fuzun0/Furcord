@@ -72,7 +72,6 @@ fun UserAvatar(
 
 private enum class MicTestState { Idle, Recording, Recorded, Playing }
 
-private val MIC_TEST_FORMAT = javax.sound.sampled.AudioFormat(48000f, 16, 1, true, false)
 private const val MIC_TEST_MAX_BYTES = 48000 * 2 * 10   // en fazla 10 sn kayıt
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -84,6 +83,8 @@ fun ProfileSettingsDialog(
     onDismiss: () -> Unit,
     onSaved: (newDisplayName: String, newPhotoURL: String) -> Unit,
     onSignOut: (() -> Unit)? = null,
+    /** Mobil "Profil" sekmesi: iletişim kutusu yerine tam sayfa içerik olarak çizilir. */
+    asScreen: Boolean = false,
 ) {
     val scope = rememberCoroutineScope()
 
@@ -102,7 +103,7 @@ fun ProfileSettingsDialog(
         micRecording = null
         micState = MicTestState.Recording
         micJob = scope.launch(Dispatchers.IO) {
-            var line: javax.sound.sampled.TargetDataLine? = null
+            var line: com.furcord.voice.CaptureLine? = null
             val out = java.io.ByteArrayOutputStream()
             try {
                 // Sunucuda ses kanalına bağlıyken mikrofon hattı motor tarafından tutulur → ikinci kez açılamaz.
@@ -112,9 +113,7 @@ fun ProfileSettingsDialog(
                 if (viaEngine) {
                     com.furcord.voice.VoiceEngine.micTap = { b, n -> if (frames.size < 100) frames.offer(b.copyOf(n)) }
                 } else {
-                    line = com.furcord.voice.AudioDevices.inputLine(com.furcord.auth.AppPrefs.micDevice, MIC_TEST_FORMAT)
-                    line.open(MIC_TEST_FORMAT)
-                    line.start()
+                    line = com.furcord.voice.AudioDevices.openInput(com.furcord.auth.AppPrefs.micDevice)
                 }
                 var idleMs = 0
                 while (isActive && out.size() < MIC_TEST_MAX_BYTES) {
@@ -170,11 +169,9 @@ fun ProfileSettingsDialog(
         micTestError = ""
         micState = MicTestState.Playing
         micJob = scope.launch(Dispatchers.IO) {
-            var line: javax.sound.sampled.SourceDataLine? = null
+            var line: com.furcord.voice.PlaybackLine? = null
             try {
-                line = com.furcord.voice.AudioDevices.outputLine(com.furcord.auth.AppPrefs.speakerDevice, MIC_TEST_FORMAT)
-                line.open(MIC_TEST_FORMAT)
-                line.start()
+                line = com.furcord.voice.AudioDevices.openOutput(com.furcord.auth.AppPrefs.speakerDevice)
                 var off = 0
                 while (isActive && off < data.size) {
                     val len = minOf(3840, data.size - off)
@@ -214,17 +211,21 @@ fun ProfileSettingsDialog(
         }
     }
 
-    Dialog(onDismissRequest = onDismiss) {
+    val mobileUi = LocalIsMobile.current
+    @Composable fun Host(content: @Composable () -> Unit) {
+        if (asScreen) content() else Dialog(onDismissRequest = onDismiss) { content() }
+    }
+    Host {
         Surface(
-            shape          = RoundedCornerShape(12.dp),
+            shape          = if (asScreen) androidx.compose.ui.graphics.RectangleShape else RoundedCornerShape(12.dp),
             color          = AppColors.BgSidebar,
-            tonalElevation = 8.dp,
-            modifier       = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+            tonalElevation = if (asScreen) 0.dp else 8.dp,
+            modifier       = if (asScreen) Modifier.fillMaxSize() else Modifier.fillMaxWidth().padding(horizontal = 16.dp),
         ) {
             Column(
                 modifier = Modifier
                     .verticalScroll(androidx.compose.foundation.rememberScrollState())
-                    .padding(28.dp),
+                    .padding(if (mobileUi) 20.dp else 28.dp),
                 verticalArrangement = Arrangement.spacedBy(16.dp),
             ) {
                 Text(
@@ -352,8 +353,7 @@ fun ProfileSettingsDialog(
                             Text(currentUser.furcordId, color = AppColors.TextSecondary, fontSize = 14.sp)
                         }
                         TextButton(onClick = {
-                            val clip = java.awt.Toolkit.getDefaultToolkit().systemClipboard
-                            clip.setContents(java.awt.datatransfer.StringSelection(currentUser.furcordId), null)
+                            com.furcord.platform.copyToClipboard(currentUser.furcordId)
                             copyDone = true
                         }) {
                             Text(if (copyDone) "Kopyalandı!" else "Kopyala", color = AppColors.Accent, fontSize = 12.sp)
@@ -410,6 +410,143 @@ fun ProfileSettingsDialog(
                     }
                 }
 
+                // ── Kanal Giriş/Çıkış ve Bildirim Sesleri ──────────────────────────────
+                var joinVol    by remember { mutableStateOf(AppPrefs.joinLeaveVolume) }
+                var muteJoin   by remember { mutableStateOf(AppPrefs.muteJoinLeaveSounds) }
+                var notifyVol  by remember { mutableStateOf(AppPrefs.notificationVolume) }
+                var muteNotify by remember { mutableStateOf(AppPrefs.muteNotificationSounds) }
+
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(AppColors.BgElevated)
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text(
+                        text          = "KANAL VE BİLDİRİM SESLERİ",
+                        fontSize      = 11.sp,
+                        fontWeight    = FontWeight.Bold,
+                        color         = AppColors.TextMuted,
+                        letterSpacing = 0.8.sp,
+                    )
+
+                    // Giriş / Çıkış Sesi
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                text     = "Kanal giriş ve çıkış sesleri",
+                                fontSize = 13.sp,
+                                color    = AppColors.TextPrimary,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Text(
+                                text       = if (muteJoin || joinVol <= 0.01f) "Kapalı" else "%${(joinVol * 100).toInt()}",
+                                fontSize   = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color      = if (muteJoin || joinVol <= 0.01f) AppColors.Danger else AppColors.TextSecondary,
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Switch(
+                                checked         = !muteJoin,
+                                onCheckedChange = { enabled ->
+                                    muteJoin = !enabled
+                                    AppPrefs.muteJoinLeaveSounds = !enabled
+                                    if (enabled && joinVol <= 0.01f) {
+                                        joinVol = 0.45f
+                                        AppPrefs.joinLeaveVolume = 0.45f
+                                    }
+                                },
+                            )
+                        }
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Slider(
+                                value         = if (muteJoin) 0f else joinVol,
+                                enabled       = !muteJoin,
+                                onValueChange = { v ->
+                                    joinVol = v
+                                    AppPrefs.joinLeaveVolume = v
+                                },
+                                valueRange = 0f..1f,
+                                colors     = SliderDefaults.colors(
+                                    thumbColor       = AppColors.Accent,
+                                    activeTrackColor = AppColors.Accent,
+                                ),
+                                modifier = Modifier.weight(1f),
+                            )
+                            OutlinedButton(
+                                enabled = !muteJoin && joinVol > 0.01f,
+                                onClick = { com.furcord.platform.SoundEffect.playJoin() },
+                                shape   = RoundedCornerShape(8.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                colors  = ButtonDefaults.outlinedButtonColors(contentColor = Color(0xFFB5BAC1)),
+                            ) { Text("Test", fontSize = 12.sp) }
+                        }
+                    }
+
+                    HorizontalDivider(color = AppColors.Outline)
+
+                    // Bildirim Sesi
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                text     = "Bildirim sesleri (mesaj / bahsetme)",
+                                fontSize = 13.sp,
+                                color    = AppColors.TextPrimary,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Text(
+                                text       = if (muteNotify || notifyVol <= 0.01f) "Kapalı" else "%${(notifyVol * 100).toInt()}",
+                                fontSize   = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color      = if (muteNotify || notifyVol <= 0.01f) AppColors.Danger else AppColors.TextSecondary,
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Switch(
+                                checked         = !muteNotify,
+                                onCheckedChange = { enabled ->
+                                    muteNotify = !enabled
+                                    AppPrefs.muteNotificationSounds = !enabled
+                                    if (enabled && notifyVol <= 0.01f) {
+                                        notifyVol = 0.55f
+                                        AppPrefs.notificationVolume = 0.55f
+                                    }
+                                },
+                            )
+                        }
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Slider(
+                                value         = if (muteNotify) 0f else notifyVol,
+                                enabled       = !muteNotify,
+                                onValueChange = { v ->
+                                    notifyVol = v
+                                    AppPrefs.notificationVolume = v
+                                },
+                                valueRange = 0f..1f,
+                                colors     = SliderDefaults.colors(
+                                    thumbColor       = AppColors.Accent,
+                                    activeTrackColor = AppColors.Accent,
+                                ),
+                                modifier = Modifier.weight(1f),
+                            )
+                            OutlinedButton(
+                                enabled = !muteNotify && notifyVol > 0.01f,
+                                onClick = { com.furcord.platform.SoundEffect.playNotify() },
+                                shape   = RoundedCornerShape(8.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                colors  = ButtonDefaults.outlinedButtonColors(contentColor = Color(0xFFB5BAC1)),
+                            ) { Text("Test", fontSize = 12.sp) }
+                        }
+                    }
+                }
+
                 // ── Oyun etkinliği gizliliği ───────────────────────────────────────────
                 var showGame by remember { mutableStateOf(AppPrefs.showGameActivity) }
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -456,13 +593,7 @@ fun ProfileSettingsDialog(
                             enabled = !joinBusy,
                             onClick = {
                                 joinJob = scope.launch(Dispatchers.IO) {
-                                    val dlg = java.awt.FileDialog(null as java.awt.Frame?, "Giriş sesi seç", java.awt.FileDialog.LOAD)
-                                    dlg.setFilenameFilter { _, n ->
-                                        n.lowercase().substringAfterLast('.') in setOf("wav", "mp3", "ogg", "m4a", "flac", "aac", "opus", "aiff", "au")
-                                    }
-                                    dlg.isVisible = true
-                                    val name = dlg.file ?: return@launch
-                                    val src = java.io.File(dlg.directory, name)
+                                    val src = com.furcord.platform.pickFile("Giriş sesi seç", com.furcord.platform.PickKind.Audio) ?: return@launch
                                     joinBusy = true
                                     try {
                                         joinStatus = "Hazırlanıyor…"
@@ -610,7 +741,7 @@ fun ProfileSettingsDialog(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
                 ) {
-                    TextButton(onClick = onDismiss) {
+                    if (!asScreen) TextButton(onClick = onDismiss) {
                         Text("Iptal", color = Color(0xFFB5BAC1))
                     }
                     Button(

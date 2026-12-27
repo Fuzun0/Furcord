@@ -2,6 +2,9 @@ package com.furcord.ui
 
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -19,10 +22,16 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.ui.graphics.ImageBitmap
-import androidx.compose.ui.graphics.asComposeImageBitmap
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.res.loadImageBitmap
+import com.furcord.platform.decodeImageBitmap
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -35,10 +44,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import org.jetbrains.skia.Bitmap
-import org.jetbrains.skia.Codec
-import org.jetbrains.skia.Data
-import org.jetbrains.skia.ImageInfo
 
 /** Çözülmüş görsel: tek kare (statik) veya birden çok kare (animasyonlu GIF). */
 class LoadedMedia(val frames: List<ImageBitmap>, val durationsMs: List<Int>)
@@ -58,7 +63,7 @@ private object MediaCache {
             runCatching {
                 val bytes = Attachments.bytes(info, idToken)
                 val media = (if (info.isGif) decodeGif(bytes) else null)
-                    ?: LoadedMedia(listOf(loadImageBitmap(bytes.inputStream())), listOf(0))
+                    ?: LoadedMedia(listOf(decodeImageBitmap(bytes.inputStream())), listOf(0))
                 synchronized(mem) { mem[key(info.url)] = media }
                 media
             }.getOrNull()
@@ -66,31 +71,8 @@ private object MediaCache {
     }
 
     /** GIF karelerini tek tek çözer; tek kareliyse null döner (statik yol kullanılır). */
-    private fun decodeGif(bytes: ByteArray): LoadedMedia? {
-        val codec = Codec.makeFromData(Data.makeFromBytes(bytes))
-        try {
-            val n = codec.frameCount
-            if (n <= 1) return null
-            val w = codec.width
-            val h = codec.height
-            val perFrame = w.toLong() * h * 4
-            val maxFrames = (160L * 1024 * 1024 / perFrame).toInt().coerceIn(1, n)
-            val infos = codec.framesInfo
-            val bitmaps = ArrayList<Bitmap>(maxFrames)
-            for (i in 0 until maxFrames) {
-                val prior = infos[i].requiredFrame
-                val bmp = if (prior in 0 until bitmaps.size) bitmaps[prior].makeClone()
-                else Bitmap().apply { allocPixels(ImageInfo.makeN32Premul(w, h)) }
-                if (prior in 0 until bitmaps.size) codec.readPixels(bmp, i, prior) else codec.readPixels(bmp, i)
-                bitmaps += bmp
-            }
-            val frames = bitmaps.map { it.asComposeImageBitmap() }
-            val durs = (0 until maxFrames).map { i -> infos[i].duration.let { if (it <= 10) 100 else it } }
-            return LoadedMedia(frames, durs)
-        } finally {
-            codec.close()
-        }
-    }
+    private fun decodeGif(bytes: ByteArray): LoadedMedia? =
+        com.furcord.platform.decodeAnimatedGif(bytes)?.let { (frames, durs) -> LoadedMedia(frames, durs) }
 }
 
 /**
@@ -146,12 +128,20 @@ private fun ImageAttachment(
                     }
                 }
             }
+            val mobile = LocalIsMobile.current
+            var viewer by remember(m) { mutableStateOf(false) }
             Image(
                 bitmap             = m.frames[idx.coerceIn(0, m.frames.size - 1)],
                 contentDescription = "Görsel",
                 modifier           = Modifier.widthIn(max = maxWidth).heightIn(max = maxHeight)
-                    .clip(RoundedCornerShape(8.dp)),
+                    .clip(RoundedCornerShape(8.dp))
+                    .then(if (mobile) Modifier.clickable { viewer = true } else Modifier),
                 contentScale       = ContentScale.Fit,
+            )
+            if (viewer) FullscreenImageViewer(
+                bitmap = m.frames[idx.coerceIn(0, m.frames.size - 1)],
+                onDismiss = { viewer = false },
+                onDownload = onDownload,
             )
         }
         failed || !auto -> FileCard(info, idToken, maxWidth, onDownload)
@@ -339,5 +329,53 @@ fun AttachmentThumb(url: String, idToken: String, size: Dp = 40.dp) {
             },
             null, tint = AppColors.Accent, modifier = Modifier.size(size / 2),
         )
+    }
+}
+
+/** Mobil tam ekran görsel görüntüleyici: çimdikle yakınlaştırma, çift dokunma, sürükleme, indirme. */
+@Composable
+fun FullscreenImageViewer(bitmap: ImageBitmap, onDismiss: () -> Unit, onDownload: (() -> Unit)? = null) {
+    androidx.compose.ui.window.Dialog(
+        onDismissRequest = onDismiss,
+        properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        var scale by remember { mutableStateOf(1f) }
+        var offset by remember { mutableStateOf(androidx.compose.ui.geometry.Offset.Zero) }
+        Box(
+            Modifier.fillMaxSize().background(Color.Black)
+                .pointerInput(Unit) {
+                    detectTransformGestures { _, pan, zoom, _ ->
+                        scale = (scale * zoom).coerceIn(1f, 6f)
+                        offset = if (scale <= 1.01f) androidx.compose.ui.geometry.Offset.Zero else offset + pan
+                    }
+                }
+                .pointerInput(Unit) {
+                    detectTapGestures(onDoubleTap = {
+                        if (scale > 1.01f) { scale = 1f; offset = androidx.compose.ui.geometry.Offset.Zero } else scale = 2.5f
+                    })
+                },
+            contentAlignment = Alignment.Center,
+        ) {
+            Image(
+                bitmap = bitmap, contentDescription = "Görsel",
+                modifier = Modifier.fillMaxSize().graphicsLayer(
+                    scaleX = scale, scaleY = scale, translationX = offset.x, translationY = offset.y,
+                ),
+                contentScale = ContentScale.Fit,
+            )
+            Row(
+                Modifier.align(Alignment.TopEnd).statusBarsPadding().padding(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                if (onDownload != null) IconButton(
+                    onClick = onDownload,
+                    modifier = Modifier.size(48.dp).clip(androidx.compose.foundation.shape.CircleShape).background(Color(0x66000000)),
+                ) { Icon(Icons.Default.Download, "İndir", tint = Color.White) }
+                IconButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.size(48.dp).clip(androidx.compose.foundation.shape.CircleShape).background(Color(0x66000000)),
+                ) { Icon(Icons.Default.Close, "Kapat", tint = Color.White) }
+            }
+        }
     }
 }

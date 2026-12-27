@@ -47,7 +47,7 @@ fun FriendAddDialog(
             Modifier
                 .background(BgDialF, RoundedCornerShape(12.dp))
                 .padding(24.dp)
-                .width(360.dp),
+                .widthIn(max = 360.dp).fillMaxWidth(),
         ) {
             Text(
                 "Arkadaş Ekle / Mesaj Gönder",

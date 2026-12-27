@@ -9,7 +9,7 @@ import java.io.File
 object AppPrefs {
 
     private val file: File
-        get() = File(System.getProperty("user.home"), ".furcord_prefs")
+        get() = File(com.furcord.platform.appDataDir(), ".furcord_prefs")
 
     private val lock = Any()
 
@@ -115,4 +115,24 @@ object AppPrefs {
     var speakerDevice: String
         get()      = get("speakerDevice", "")
         set(value) = set("speakerDevice", value)
+
+    /** Kanal giriş/çıkış ses seviyesi (0.0..1.0; varsayılan 0.45 — eskisine göre çok daha yumuşak). */
+    var joinLeaveVolume: Float
+        get()      = getFloat("joinLeaveVolume", 0.45f).coerceIn(0f, 1f)
+        set(value) { setFloat("joinLeaveVolume", value.coerceIn(0f, 1f)) }
+
+    /** Kanal giriş ve çıkış seslerini tamamen kapat. */
+    var muteJoinLeaveSounds: Boolean
+        get()      = get("muteJoinLeaveSounds", "false") == "true"
+        set(value) = set("muteJoinLeaveSounds", value.toString())
+
+    /** Bildirim ses seviyesi (0.0..1.0; varsayılan 0.55). */
+    var notificationVolume: Float
+        get()      = getFloat("notificationVolume", 0.55f).coerceIn(0f, 1f)
+        set(value) { setFloat("notificationVolume", value.coerceIn(0f, 1f)) }
+
+    /** Bildirim seslerini tamamen kapat. */
+    var muteNotificationSounds: Boolean
+        get()      = get("muteNotificationSounds", "false") == "true"
+        set(value) = set("muteNotificationSounds", value.toString())
 }

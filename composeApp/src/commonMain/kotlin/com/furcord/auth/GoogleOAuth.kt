@@ -1,9 +1,13 @@
 package com.furcord.auth
 
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
-import java.awt.Desktop
 import java.net.HttpURLConnection
+import java.net.InetAddress
+import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.URI
 import java.net.URL
@@ -33,7 +37,7 @@ object GoogleOAuth {
     private const val TOKEN_URL = "https://oauth2.googleapis.com/token"
 
     private fun clientId(): String =
-        System.getProperty("furcord.google.clientId")
+        com.furcord.platform.PlatformConfig.get("google.clientId")
             ?: System.getenv("FURCORD_GOOGLE_CLIENT_ID")
             ?: throw IllegalStateException(
                 "Google Client ID yapılandırması eksik. " +
@@ -41,7 +45,7 @@ object GoogleOAuth {
             )
 
     private fun clientSecret(): String =
-        System.getProperty("furcord.google.clientSecret")
+        com.furcord.platform.PlatformConfig.get("google.clientSecret")
             ?: System.getenv("FURCORD_GOOGLE_CLIENT_SECRET")
             ?: throw IllegalStateException(
                 "Google Client Secret yapılandırması eksik. " +
@@ -59,56 +63,110 @@ object GoogleOAuth {
     suspend fun getAccessToken(): String = withContext(Dispatchers.IO) {
         val clientId     = clientId()
         val clientSecret = clientSecret()
-        val port        = 8085   // sabit port – Google Console'a eklenmeli
-        ServerSocket(port).use { server ->
-            val redirectUri = "http://127.0.0.1:$port"
-            val verifier    = randomBase64(32)
-            val challenge   = sha256Base64(verifier)
-            val state       = randomBase64(16)
-
-            val authUrl = buildString {
-                append(AUTH_URL); append("?")
-                append(enc("client_id",             clientId))
-                append("&"); append(enc("redirect_uri",  redirectUri))
-                append("&response_type=code")
-                append("&scope=openid%20email%20profile")
-                append("&"); append(enc("code_challenge", challenge))
-                append("&code_challenge_method=S256")
-                append("&"); append(enc("state",          state))
-                append("&access_type=online")
+        val port         = 8085   // sabit port – Google Console'a eklenmeli
+        val server = try {
+            ServerSocket().apply {
+                reuseAddress = true
+                bind(InetSocketAddress(InetAddress.getByName("127.0.0.1"), port), 4)
             }
+        } catch (e: java.net.BindException) {
+            throw Exception("Giriş için $port portu kullanımda. Uygulamayı kapatıp tekrar aç ve yeniden dene.")
+        }
+        // Sürücü korutin iptal edilirse (ekran yeniden oluşturma vb.) accept() beklemesi bitsin, port serbest kalsın
+        val cancelHook = currentCoroutineContext()[Job]?.invokeOnCompletion { runCatching { server.close() } }
+        // Android: tarayıcı gezisi boyunca süreç canlı kalsın (ön plan servisi)
+        com.furcord.platform.authSessionBegin()
+        try {
+            server.use {
+                val deadline    = System.currentTimeMillis() + 180_000L
+                val redirectUri = "http://127.0.0.1:$port"
+                val verifier    = randomBase64(32)
+                val challenge   = sha256Base64(verifier)
+                val state       = randomBase64(16)
 
-            // Open the default browser
-            Desktop.getDesktop().browse(URI(authUrl))
-
-            // Wait for Google to redirect back with the code
-            val code = server.accept().use { socket ->
-                val firstLine = socket.inputStream.bufferedReader().readLine() ?: ""
-                val query     = firstLine
-                    .substringAfter("?", "")
-                    .substringBefore(" HTTP")
-                val params    = query.split("&").associate {
-                    it.substringBefore("=") to
-                            URLDecoder.decode(it.substringAfter("=", ""), "UTF-8")
+                val authUrl = buildString {
+                    append(AUTH_URL); append("?")
+                    append(enc("client_id",             clientId))
+                    append("&"); append(enc("redirect_uri",  redirectUri))
+                    append("&response_type=code")
+                    append("&scope=openid%20email%20profile")
+                    append("&"); append(enc("code_challenge", challenge))
+                    append("&code_challenge_method=S256")
+                    append("&"); append(enc("state",          state))
+                    append("&access_type=online")
+                    append("&prompt=select_account")   // hesap seçimi/onayı her seferinde gösterilsin
                 }
 
-                // Send success page to the browser tab
-                val html     = """
-                    <html><body style="font-family:sans-serif;text-align:center;padding:60px;background:#1e1e2e;color:#cdd6f4">
-                    <h2>✅ Furcord giriş başarılı!</h2>
-                    <p style="color:#a6adc8">Bu sekmeyi kapatabilirsiniz.</p>
-                    </body></html>
-                """.trimIndent()
-                val response = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=UTF-8\r\n" +
-                        "Content-Length: ${html.toByteArray().size}\r\n\r\n$html"
-                socket.outputStream.write(response.toByteArray())
+                // Cihazın varsayılan tarayıcısında aç (Android: ACTION_VIEW)
+                if (!com.furcord.platform.openUrlInBrowser(authUrl)) throw IllegalStateException("Tarayıcı açılamadı.")
 
-                if (params["state"] != state) throw Exception("Güvenlik hatası: state uyuşmuyor.")
-                params["code"] ?: throw Exception("Google'dan auth kodu alınamadı.")
+                // Google kodla geri yönlendirene kadar bekle (tarayıcı boş/favicon bağlantıları açabilir → döngü)
+                var code: String? = null
+                while (code == null) {
+                    val remaining = (deadline - System.currentTimeMillis()).toInt()
+                    if (remaining <= 0) throw Exception("Giriş zaman aşımına uğradı. Tekrar dene.")
+                    server.soTimeout = remaining
+                    val socket = try { server.accept() }
+                    catch (e: java.net.SocketTimeoutException) { throw Exception("Giriş zaman aşımına uğradı. Tekrar dene.") }
+                    catch (e: java.net.SocketException) {
+                        currentCoroutineContext().ensureActive()
+                        throw Exception("Giriş iptal edildi.")
+                    }
+                    code = socket.use { handleConnection(it, state) }
+                }
+                exchangeCodeForIdToken(code, verifier, redirectUri, clientId, clientSecret)
             }
-
-            exchangeCodeForIdToken(code, verifier, redirectUri, clientId, clientSecret)
+        } finally {
+            cancelHook?.dispose()
+            com.furcord.platform.authSessionEnd()
         }
+    }
+
+    /** Tek bağlantıyı işler. Kod geldiyse döner, yok sayılacak istekse (favicon/boş) null; hata/iptalde istisna. */
+    private fun handleConnection(socket: java.net.Socket, state: String): String? {
+        socket.soTimeout = 5_000
+        val firstLine = try { socket.inputStream.bufferedReader().readLine() } catch (_: Exception) { null } ?: return null
+        if (!firstLine.contains("code=") && !firstLine.contains("error=")) {
+            // favicon vb.: boş yanıtla geç, beklemeye devam
+            runCatching {
+                socket.outputStream.write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
+                socket.outputStream.flush()
+            }
+            return null
+        }
+        val query  = firstLine.substringAfter("?", "").substringBefore(" HTTP")
+        val params = query.split("&").filter { it.isNotEmpty() }.associate {
+            it.substringBefore("=") to URLDecoder.decode(it.substringAfter("=", ""), "UTF-8")
+        }
+        val err = params["error"]
+        val ok  = err == null && params["state"] == state && params["code"] != null
+
+        // Android: tarayıcı sayfasından uygulamaya otomatik dönüş + yedek buton (furcord://auth-done; masaüstünde null)
+        val back = com.furcord.platform.appReturnLink()?.let {
+            val autoJump = if (ok) """<script>setTimeout(function(){window.location.replace("$it");},150);</script>""" else ""
+            """$autoJump<p><a href="$it" style="display:inline-block;margin-top:12px;padding:14px 28px;border-radius:10px;background:#7c5cf6;color:#fff;text-decoration:none;font-size:18px">Furcord'a dön</a></p>"""
+        } ?: ""
+        val title = if (ok) "✅ Furcord giriş başarılı!" else "⚠️ Giriş tamamlanamadı"
+        val hint  = if (ok) "Bu sekmeyi kapatabilirsiniz." else "Furcord'a dönüp tekrar deneyebilirsiniz."
+        val html  = """
+            <html><head><meta name="viewport" content="width=device-width, initial-scale=1"><meta charset="utf-8"></head><body style="font-family:sans-serif;text-align:center;padding:60px;background:#1e1e2e;color:#cdd6f4">
+            <h2>$title</h2>
+            <p style="color:#a6adc8">$hint</p>
+            $back
+            </body></html>
+        """.trimIndent()
+        val bytes = html.toByteArray(Charsets.UTF_8)
+        val head  = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=UTF-8\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n"
+        socket.outputStream.write(head.toByteArray() + bytes)
+        socket.outputStream.flush()
+        // Android: tarayıcıdan uygulamayı ön plana getirmeyi dene (kısıtlanırsa sayfadaki bağlantı kalır)
+        com.furcord.platform.bringAppToFront()
+
+        if (err != null) {
+            throw Exception(if (err == "access_denied") "Google girişi iptal edildi." else "Google girişi başarısız: $err")
+        }
+        if (params["state"] != state) throw Exception("Güvenlik hatası: state uyuşmuyor.")
+        return params["code"] ?: throw Exception("Google'dan auth kodu alınamadı.")
     }
 
     private fun exchangeCodeForIdToken(

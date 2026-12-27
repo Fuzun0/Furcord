@@ -54,7 +54,8 @@ object Notifier {
         lastDmTarget = null
         val body = if (gameName.isNotBlank()) "$gameName oynuyorsun, senden yayın yapmanı istiyor" else "Senden yayın yapmanı istiyor"
         notify(fromName, body)
-        runCatching { com.furcord.platform.SoundEffect.playNotify() }
+        // Android: bildirim kanalı zaten sesli çalar; çift "ding" olmasın diye uygulama sesi yalnızca masaüstünde
+        if (com.furcord.platform.isDesktopPlatform) runCatching { com.furcord.platform.SoundEffect.playNotify() }
     }
 
     /** Bildirim (veya tepsi simgesi) tıklandığında masaüstü tarafı çağırır. */

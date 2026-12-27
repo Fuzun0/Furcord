@@ -38,6 +38,10 @@ expect object ScreenShareManager {
     val receiverFrame: StateFlow<ImageBitmap?>
     /** Start receiving from a remote broadcaster. No-op if already receiving. */
     fun startReceiver()
+    /** Belirli bir yayıncıyı (uidHash) hemen izlemeye başlar ve anında watch isteği gönderir. */
+    fun watchUser(uidHash: Int)
+    /** Firestore sinyalinden yayıncı bilgisini (UDP duyurusu gelmeden önce bile) besler. */
+    fun hintBroadcaster(uidHash: Int)
     /** Stop receiving and release decoder resources. */
     fun stopReceiver()
     /** Ses kanalından tamamen ayrılırken çağrılır — tüm alım durumunu sıfırlar (broadcastingUidHash dahil). */

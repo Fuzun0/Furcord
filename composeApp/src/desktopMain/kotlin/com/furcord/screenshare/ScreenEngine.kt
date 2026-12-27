@@ -386,21 +386,46 @@ object ScreenEngine {
     // ── İzleyici API ─────────────────────────────────────────────────────────
 
     fun startReceiver() {
-        if (isReceiving) return
-        isReceiving = true
-        StreamAudio.startPlayback()
         VoiceEngine.onScreenFrame = ::onPacketReceived
-        // Yayıncıya "izliyorum" isteğini 2 sn'de bir gönder (yayıncı sadece izleyenlere yollar)
-        watchJob?.cancel()
-        watchJob = scope.launch {
-            while (isActive && isReceiving) {
-                val hash = _broadcastingUidHash.value
-                if (hash != 0) {
-                    VoiceEngine.sendWatchRequest(hash)
-                    VoiceEngine.sendViewQuality(hash, _viewerMaxHeight.value)   // izleyiciye özel çözünürlük
+        if (!isReceiving) {
+            isReceiving = true
+            StreamAudio.startPlayback()
+        }
+        if (watchJob?.isActive != true) {
+            watchJob = scope.launch {
+                // DİKKAT: ScreenEngine.isActive (kendi yayınımız) DEĞİL, coroutine isActive kontrol edilmeli!
+                while (currentCoroutineContext().isActive && isReceiving) {
+                    val hash = _broadcastingUidHash.value
+                    if (hash != 0) {
+                        VoiceEngine.sendWatchRequest(hash)
+                        VoiceEngine.sendViewQuality(hash, _viewerMaxHeight.value)
+                    }
+                    delay(if (hash != 0) 1_500 else 400)
                 }
-                delay(if (hash != 0) 2_000 else 500)
             }
+        }
+        val hash = _broadcastingUidHash.value
+        if (hash != 0) {
+            VoiceEngine.sendWatchRequest(hash)
+            VoiceEngine.sendViewQuality(hash, _viewerMaxHeight.value)
+        }
+    }
+
+    fun watchUser(uidHash: Int) {
+        if (uidHash != 0 && uidHash != _broadcastingUidHash.value) {
+            fragments.clear(); synchronized(pendingSeqs) { pendingSeqs.clear() }
+            lastCompletedSeq = -1
+            DirectorCut.clear()
+            _broadcastingUidHash.value = uidHash
+        }
+        if (uidHash != 0) lastFrameMs = System.currentTimeMillis() + 4_000L // ilk kare gelene dek zaman aşımını koru
+        startReceiver()
+    }
+
+    fun hintBroadcaster(uidHash: Int) {
+        if (uidHash != 0) {
+            if (_broadcastingUidHash.value == 0) _broadcastingUidHash.value = uidHash
+            if (lastFrameMs == 0L) lastFrameMs = System.currentTimeMillis()
         }
     }
 

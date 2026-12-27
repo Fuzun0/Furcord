@@ -4,6 +4,8 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.background
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -33,20 +35,32 @@ private fun GoogleLetter() {
 fun AuthScreen(onAuthenticated: (AuthUser) -> Unit) {
     val scope   = rememberCoroutineScope()
     var loading by remember { mutableStateOf(false) }
+    var googleLoading by remember { mutableStateOf(false) }
+    var googleJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
     var error   by remember { mutableStateOf("") }
+    val mobile  = LocalIsMobile.current
+    // Android: Google girişi için istemci kimliği/sırrı derlemede yoksa seçenek "kullanılamıyor" gösterilir
+    val googleAvailable = !mobile || (com.furcord.platform.PlatformConfig.get("google.clientId") != null &&
+        com.furcord.platform.PlatformConfig.get("google.clientSecret") != null)
+    var email    by remember { mutableStateOf("") }
+    var password by remember { mutableStateOf("") }
+    var registerMode by remember { mutableStateOf(false) }
 
     Box(
-        modifier = Modifier.fillMaxSize(),
+        modifier = Modifier.fillMaxSize()
+            .then(if (mobile) Modifier.background(AppColors.BgDeepest).windowInsetsPadding(WindowInsets.safeDrawing) else Modifier),
         contentAlignment = Alignment.Center,
     ) {
         Card(
-            modifier  = Modifier.width(380.dp),
+            modifier  = if (mobile) Modifier.widthIn(max = 440.dp).fillMaxWidth().padding(16.dp)
+                            .verticalScroll(androidx.compose.foundation.rememberScrollState())
+                        else Modifier.width(380.dp),
             shape     = RoundedCornerShape(16.dp),
             colors    = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
             elevation = CardDefaults.cardElevation(defaultElevation = 8.dp),
         ) {
             Column(
-                modifier            = Modifier.padding(horizontal = 32.dp, vertical = 40.dp),
+                modifier            = Modifier.padding(horizontal = if (mobile) 20.dp else 32.dp, vertical = if (mobile) 28.dp else 40.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(16.dp),
             ) {
@@ -59,7 +73,7 @@ fun AuthScreen(onAuthenticated: (AuthUser) -> Unit) {
                     textAlign  = TextAlign.Center,
                 )
                 Text(
-                    text      = "Devam etmek için Google hesabınla giriş yap.",
+                    text      = if (mobile) "Devam etmek için giriş yap." else "Devam etmek için Google hesabınla giriş yap.",
                     style     = MaterialTheme.typography.bodyMedium,
                     color     = MaterialTheme.colorScheme.onSurfaceVariant,
                     textAlign = TextAlign.Center,
@@ -67,29 +81,87 @@ fun AuthScreen(onAuthenticated: (AuthUser) -> Unit) {
 
                 Spacer(Modifier.height(8.dp))
 
+                if (mobile) {
+                    OutlinedTextField(
+                        value = email, onValueChange = { email = it },
+                        label = { Text("E-posta") }, singleLine = true, enabled = !loading,
+                        keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
+                            keyboardType = androidx.compose.ui.text.input.KeyboardType.Email,
+                            imeAction = androidx.compose.ui.text.input.ImeAction.Next,
+                        ),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = password, onValueChange = { password = it },
+                        label = { Text("Şifre") }, singleLine = true, enabled = !loading,
+                        visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
+                        keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
+                            keyboardType = androidx.compose.ui.text.input.KeyboardType.Password,
+                            imeAction = androidx.compose.ui.text.input.ImeAction.Done,
+                        ),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Button(
+                        onClick = {
+                            if (loading) return@Button
+                            if (email.isBlank() || password.isBlank()) { error = "E-posta ve şifre gerekli."; return@Button }
+                            error = ""; loading = true
+                            scope.launch {
+                                val r = if (registerMode) FirebaseAuth.register(email.trim(), password)
+                                        else FirebaseAuth.signIn(email.trim(), password)
+                                loading = false
+                                when (r) {
+                                    is AuthResult.Success -> onAuthenticated(r.user)
+                                    is AuthResult.Failure -> error = r.message
+                                }
+                            }
+                        },
+                        enabled = !loading,
+                        modifier = Modifier.fillMaxWidth().height(52.dp),
+                        shape = RoundedCornerShape(10.dp),
+                    ) {
+                        if (loading) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp, color = Color.White)
+                        else Text(if (registerMode) "Kayıt Ol" else "Giriş Yap", fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                    TextButton(onClick = { registerMode = !registerMode; error = "" }, modifier = Modifier.heightIn(min = 48.dp)) {
+                        Text(if (registerMode) "Zaten hesabın var mı? Giriş yap" else "Hesabın yok mu? Kayıt ol", fontSize = 14.sp)
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        HorizontalDivider(Modifier.weight(1f))
+                        Text("veya", fontSize = 13.sp, color = MaterialTheme.colorScheme.outline)
+                        HorizontalDivider(Modifier.weight(1f))
+                    }
+                }
+
                 OutlinedButton(
                     onClick  = {
-                        if (!loading) {
+                        if (!loading && googleAvailable) {
                             error = ""
                             loading = true
-                            scope.launch {
-                                val result = FirebaseAuth.signInWithGoogle()
-                                loading = false
-                                when (result) {
-                                    is AuthResult.Success -> onAuthenticated(result.user)
-                                    is AuthResult.Failure -> error = result.message
+                            googleLoading = true
+                            googleJob = scope.launch {
+                                try {
+                                    val result = FirebaseAuth.signInWithGoogle()
+                                    when (result) {
+                                        is AuthResult.Success -> onAuthenticated(result.user)
+                                        is AuthResult.Failure -> error = result.message
+                                    }
+                                } finally {
+                                    loading = false
+                                    googleLoading = false
+                                    googleJob = null
                                 }
                             }
                         }
                     },
-                    enabled  = !loading,
+                    enabled  = !loading && googleAvailable,
                     modifier = Modifier.fillMaxWidth().height(52.dp),
                     shape    = RoundedCornerShape(10.dp),
                     colors   = ButtonDefaults.outlinedButtonColors(
                         containerColor = MaterialTheme.colorScheme.surface,
                     ),
                 ) {
-                    if (loading) {
+                    if (googleLoading) {
                         CircularProgressIndicator(
                             modifier    = Modifier.size(20.dp),
                             strokeWidth = 2.dp,
@@ -100,11 +172,31 @@ fun AuthScreen(onAuthenticated: (AuthUser) -> Unit) {
                         GoogleLetter()
                         Spacer(Modifier.width(12.dp))
                         Text(
-                            text       = "Google ile Giriş Yap",
+                            text       = if (googleAvailable) "Google ile Giriş Yap" else "Google ile giriş bu derlemede kullanılamıyor",
                             fontWeight = FontWeight.SemiBold,
-                            fontSize   = 15.sp,
+                            fontSize   = if (googleAvailable) 15.sp else 13.sp,
+                            textAlign  = TextAlign.Center,
                         )
                     }
+                }
+                if (googleLoading) {
+                    TextButton(
+                        onClick = {
+                            googleJob?.cancel()
+                            googleJob = null
+                            googleLoading = false
+                            loading = false
+                        },
+                        modifier = Modifier.heightIn(min = 40.dp),
+                    ) {
+                        Text("İptal", fontSize = 13.sp)
+                    }
+                }
+                if (!googleAvailable) {
+                    Text(
+                        "Bu APK Google OAuth bilgileri olmadan derlendi; e-posta ve şifre ile giriş yapabilirsin.",
+                        fontSize = 12.sp, color = MaterialTheme.colorScheme.outline, textAlign = TextAlign.Center,
+                    )
                 }
 
                 AnimatedVisibility(

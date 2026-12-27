@@ -1,9 +1,10 @@
-name: Release Windows + Update Firestore
+name: Release Windows & Android + Update Firestore
 
 on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -23,6 +24,9 @@ jobs:
           distribution: temurin
           java-version: "21"
 
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v3
 
@@ -31,23 +35,65 @@ jobs:
         shell: pwsh
         run: |
           $tag = "${{ github.ref_name }}"
-          $ver = if ($tag.StartsWith("v")) { $tag.Substring(1) } else { $tag }
+          if ($tag.StartsWith("v")) {
+            $ver = $tag.Substring(1)
+          } else {
+            $line = Get-Content gradle.properties | Where-Object { $_ -match '^appVersion=' } | Select-Object -First 1
+            $ver = if ($line) { ($line -split '=', 2)[1].Trim() } else { "1.0.90" }
+          }
           "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "tag=v$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
 
       - name: Build MSI
         shell: pwsh
         env:
           FURCORD_GOOGLE_CLIENT_ID: ${{ secrets.FURCORD_GOOGLE_CLIENT_ID }}
           FURCORD_GOOGLE_CLIENT_SECRET: ${{ secrets.FURCORD_GOOGLE_CLIENT_SECRET }}
+          LIVEKIT_URL: ${{ secrets.LIVEKIT_URL }}
+          LIVEKIT_API_KEY: ${{ secrets.LIVEKIT_API_KEY }}
+          LIVEKIT_API_SECRET: ${{ secrets.LIVEKIT_API_SECRET }}
         run: |
           $ver = "${{ steps.ver.outputs.version }}"
           ./gradlew.bat :composeApp:packageMsi "-PappVersion=$ver"
 
+      # ── Android APK (masaüstüyle aynı Firebase projesi + aynı Google OAuth istemcisi) ──
+      - name: Decode Android keystore
+        shell: pwsh
+        env:
+          KS_B64: ${{ secrets.FURCORD_KEYSTORE_BASE64 }}
+        run: |
+          if ($env:KS_B64) {
+            $path = Join-Path $env:RUNNER_TEMP "furcord-release.jks"
+            [IO.File]::WriteAllBytes($path, [Convert]::FromBase64String($env:KS_B64))
+            "FURCORD_KEYSTORE_PATH=$path" | Out-File -FilePath $env:GITHUB_ENV -Append
+          } else {
+            Write-Warning "FURCORD_KEYSTORE_BASE64 yok: APK debug anahtarıyla imzalanacak (telefonda güncelleme yerine kaldır-kur gerekebilir)."
+          }
+
+      - name: Build APK
+        shell: pwsh
+        env:
+          FURCORD_GOOGLE_CLIENT_ID: ${{ secrets.FURCORD_GOOGLE_CLIENT_ID }}
+          FURCORD_GOOGLE_CLIENT_SECRET: ${{ secrets.FURCORD_GOOGLE_CLIENT_SECRET }}
+          FURCORD_KEYSTORE_PASSWORD: ${{ secrets.FURCORD_KEYSTORE_PASSWORD }}
+          FURCORD_KEY_ALIAS: ${{ secrets.FURCORD_KEY_ALIAS }}
+          FURCORD_KEY_PASSWORD: ${{ secrets.FURCORD_KEY_PASSWORD }}
+          LIVEKIT_URL: ${{ secrets.LIVEKIT_URL }}
+          LIVEKIT_API_KEY: ${{ secrets.LIVEKIT_API_KEY }}
+          LIVEKIT_API_SECRET: ${{ secrets.LIVEKIT_API_SECRET }}
+        run: |
+          $ver = "${{ steps.ver.outputs.version }}"
+          ./gradlew.bat :composeApp:assembleRelease "-PappVersion=$ver"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item composeApp/build/outputs/apk/release/composeApp-release.apk "composeApp/build/Furcord-$ver.apk"
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.ref_name }}
-          files: composeApp/build/compose/binaries/main/msi/Furcord-${{ steps.ver.outputs.version }}.msi
+          tag_name: ${{ steps.ver.outputs.tag }}
+          files: |
+            composeApp/build/compose/binaries/main/msi/Furcord-${{ steps.ver.outputs.version }}.msi
+            composeApp/build/Furcord-${{ steps.ver.outputs.version }}.apk
           generate_release_notes: true
 
       - name: Authenticate GCP (service account)
@@ -70,7 +116,7 @@ jobs:
         env:
           FIREBASE_PROJECT_ID: furcord-13ab3
           APP_VERSION: ${{ steps.ver.outputs.version }}
-          DOWNLOAD_URL: https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}/Furcord-${{ steps.ver.outputs.version }}.msi
-          RELEASE_NOTES: GitHub release ${{ github.ref_name }}
+          DOWNLOAD_URL: https://github.com/${{ github.repository }}/releases/download/${{ steps.ver.outputs.tag }}/Furcord-${{ steps.ver.outputs.version }}.msi
+          RELEASE_NOTES: GitHub release ${{ steps.ver.outputs.tag }}
           FIRESTORE_BEARER_TOKEN: ${{ steps.token.outputs.value }}
         run: node scripts/update-firestore-version.js

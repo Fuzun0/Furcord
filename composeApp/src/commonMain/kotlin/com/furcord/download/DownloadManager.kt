@@ -8,28 +8,15 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.withLock
 import java.io.File
 import java.net.URI
-import java.net.http.HttpClient
-import java.net.http.HttpRequest
-import java.net.http.HttpResponse
-import java.time.Duration
 import java.util.zip.ZipInputStream
-import java.awt.Desktop
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
-import javax.swing.filechooser.FileSystemView
 
 
 object DownloadManager {
-        /** Masaüstündeki "Furcord Medya" klasörü (yoksa oluşturulur). */
     val mediaDir: File
-        get() {
-            // OneDrive gibi taşınmış Masaüstü klasörlerini de doğru bulur
-            val desktop = runCatching { FileSystemView.getFileSystemView().homeDirectory }.getOrNull()
-                ?.takeIf { it.isDirectory }
-                ?: File(System.getProperty("user.home"), "Desktop")
-            return File(desktop, "Furcord Medya").apply { mkdirs() }
-        }
+        get() = File(com.furcord.platform.mediaParentDir(), "Furcord Medya").apply { mkdirs() }
 
     private val AUDIO_EXT = setOf("mp3", "m4a", "opus", "wav", "ogg", "flac")
 
@@ -90,6 +77,7 @@ object DownloadManager {
                 }
                 val target = uniqueFile(mediaDir, info.name)
                 target.writeBytes(data)
+                runCatching { com.furcord.platform.PlatformMedia.exportToPublicDownloads(target) }
                 updateDownload(key) { it.copy(progress = 1f, done = true, status = "Tamamlandı — ${target.name}") }
             } catch (e: Exception) {
                 updateDownload(key) { it.copy(error = true, done = true, status = e.message ?: "İndirme başarısız") }
@@ -138,21 +126,10 @@ object DownloadManager {
     }
 
     /** Dosyayı Windows'un varsayılan medya oynatıcısında açar. */
-    fun openFile(file: File) {
-        runCatching {
-            if (Desktop.isDesktopSupported()) Desktop.getDesktop().open(file)
-        }
-    }
-        /** Dosyayı Geri Dönüşüm Kutusu'na taşır (desteklenmiyorsa siler). */
+    fun openFile(file: File) = com.furcord.platform.openFileExternally(file)
     suspend fun deleteFile(file: File): Boolean = withContext(Dispatchers.IO) {
-        runCatching {
-            if (Desktop.isDesktopSupported() && Desktop.getDesktop().isSupported(Desktop.Action.MOVE_TO_TRASH))
-                Desktop.getDesktop().moveToTrash(file)
-            else
-                file.delete()
-        }.getOrDefault(false)
+        com.furcord.platform.moveToTrash(file)
     }
-
 
 
     enum class Quality(val label: String, val height: Int?) {
@@ -164,7 +141,7 @@ object DownloadManager {
     private const val FFMPEG_URL =
         "https://github.com/BtbN/FFmpeg-Builds/releases/latest/download/ffmpeg-master-latest-win64-gpl.zip"
 
-    private val binDir = File(System.getenv("APPDATA") ?: System.getProperty("user.home"), "Furcord/bin")
+    private val binDir = com.furcord.platform.toolsDir()
     private val ytDlp = File(binDir, "yt-dlp.exe")
     private val ffmpeg = File(binDir, "ffmpeg.exe")
 
@@ -174,18 +151,17 @@ object DownloadManager {
     /** Aynı anda iki yerden araç indirilmesini önler (indirici + kırpma düzenleyicisi). */
     private val toolsLock = kotlinx.coroutines.sync.Mutex()
 
-    private val http = HttpClient.newBuilder()
-        .followRedirects(HttpClient.Redirect.ALWAYS)
-        .connectTimeout(Duration.ofSeconds(30))
-        .build()
-
-    private fun open(url: String) = http.send(
-        HttpRequest.newBuilder().uri(URI.create(url)).GET().build(),
-        HttpResponse.BodyHandlers.ofInputStream(),
-    ).takeIf { it.statusCode() in 200..299 }?.body()
+    private fun open(url: String): java.io.InputStream? {
+        val r = com.furcord.platform.PlatformHttp.send(
+            "GET", url, connectTimeoutSec = 30, timeoutSec = 120, followRedirects = true,
+        )
+        if (r.statusCode !in 200..299) { r.close(); return null }
+        return r.body
+    }
 
     /** yt-dlp ve ffmpeg yoksa indirir. Hata mesajı döner, başarıda null. */
     private suspend fun ensureTools(onStatus: (String) -> Unit): String? = withContext(Dispatchers.IO) {
+        if (!com.furcord.platform.isDesktopPlatform) return@withContext "Bu özellik yalnızca masaüstü sürümünde kullanılabilir."
         toolsLock.withLock { try {
             binDir.mkdirs()
             if (!ytDlp.exists()) {
@@ -226,6 +202,7 @@ object DownloadManager {
      * Başarıda null, hatada kullanıcıya gösterilecek mesajı döner.
      */
     suspend fun ensureFfmpeg(onStatus: (String) -> Unit): String? = withContext(Dispatchers.IO) {
+        if (!com.furcord.platform.isDesktopPlatform) return@withContext "Bu özellik yalnızca masaüstü sürümünde kullanılabilir."
         toolsLock.withLock {
             try {
                 installFfmpeg(onStatus)
@@ -236,7 +213,7 @@ object DownloadManager {
     }
 
     /**
-     * Videoyu/sesi İndirilenler klasörüne indirir.
+     * Videoyu/sesi İndirilenler klasörüne indirir (masaüstünde yt-dlp.exe + ffmpeg.exe, mobilde youtubedl-android + ffmpeg).
      * Başarıda null, hatada kullanıcıya gösterilecek mesajı döner.
      */
     suspend fun download(
@@ -245,22 +222,30 @@ object DownloadManager {
         onProgress: (Float) -> Unit,
         onStatus: (String) -> Unit,
     ): String? {
-        if (!url.startsWith("http://") && !url.startsWith("https://")) return "Geçerli bir bağlantı girin"
+        if (!url.startsWith("http://") && !url.startsWith("https://")) return "Geçerli bir bağlantı girin (http:// veya https://)"
+        return com.furcord.platform.PlatformMedia.downloadFromUrl(url, mediaDir, quality.height, onProgress, onStatus)
+    }
+
+    internal suspend fun downloadDesktop(
+        url: String,
+        outDir: File,
+        height: Int?,
+        onProgress: (Float) -> Unit,
+        onStatus: (String) -> Unit,
+    ): String? {
         ensureTools(onStatus)?.let { return it }
 
         return withContext(Dispatchers.IO) {
             try {
-                val outDir = mediaDir
                 val cmd = mutableListOf(
                     ytDlp.absolutePath, "--newline", "--no-playlist",
                     "--ffmpeg-location", binDir.absolutePath,
                     "-o", "${outDir.absolutePath}\\%(title)s.%(ext)s",
                 )
-                val h = quality.height
-                if (h == null) {
+                if (height == null) {
                     cmd += listOf("-x", "--audio-format", "mp3")
                 } else {
-                    cmd += listOf("-f", "bv*[height<=$h]+ba/b[height<=$h]", "--merge-output-format", "mp4")
+                    cmd += listOf("-f", "bv*[height<=$height]+ba/b[height<=$height]", "--merge-output-format", "mp4")
                 }
                 cmd += listOf("--", url)   // "--" : url bir seçenek gibi yorumlanmasın
 
@@ -270,7 +255,7 @@ object DownloadManager {
                 var last = ""
                 var part = 0   // video ve ses ayrı ayrı iner: 1. parça video, 2. parça ses
 
-                                process.inputStream.bufferedReader(Charsets.UTF_8).forEachLine { line ->
+                process.inputStream.bufferedReader(Charsets.UTF_8).forEachLine { line ->
                     if (line.isNotBlank()) last = line
                     if (line.startsWith("[download] Destination:")) part++
                     pct.find(line)?.let { m ->
@@ -280,7 +265,7 @@ object DownloadManager {
                         val speed = m.groupValues[4].takeIf { it.isNotBlank() && !it.startsWith("Unknown") }
                         onProgress(p / 100f)
                         onStatus(buildString {
-                            if (h != null) append(if (part <= 1) "Video · " else "Ses · ")
+                            if (height != null) append(if (part <= 1) "Video · " else "Ses · ")
                             append("%.1f / %.1f %s".format(total * p / 100f, total, unit))
                             if (speed != null) append(" · $speed")
                         })

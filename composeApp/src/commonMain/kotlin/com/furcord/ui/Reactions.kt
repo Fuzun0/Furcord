@@ -25,6 +25,8 @@ private val EMOJI_GROUPS: List<Pair<String, List<String>>> = listOf(
     "Eğlence" to ("🎉 🎊 🎁 🏆 🥇 🎮 🎯 🎲 🎵 🎶 🎧 🎤 🍕 🍔 🍟 🌭 🍿 🍩 🍪 🍫 🍺 🍻 ☕ 🥤 🐶 🐱 🐭 🐸 🐵 🦊 🐼 🐧 🦄 🔥 ⭐ 🌟 ⚡ 🌈 ☀️ 🌙 💀 👻 👀 🧠 🚀 💎").split(" "),
 )
 
+fun emojiGroups(): List<Pair<String, List<String>>> = EMOJI_GROUPS
+
 /** Mesajın altında görünen tepki çipleri (emoji + sayı). Benim tepkim vurgulanır. */
 @Composable
 fun ReactionChips(

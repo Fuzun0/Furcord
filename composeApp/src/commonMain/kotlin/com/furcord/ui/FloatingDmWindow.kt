@@ -17,6 +17,9 @@ import androidx.compose.material.icons.outlined.AddReaction
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.outlined.Delete
+import androidx.compose.material.icons.filled.PersonAdd
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -41,8 +44,6 @@ import com.furcord.auth.FirestoreClient
 import com.furcord.auth.TYPING_DISPLAY_TTL_MS
 import com.furcord.auth.TYPING_HOT_WINDOW_MS
 import com.furcord.auth.TypingThrottle
-import java.awt.FileDialog
-import java.awt.Frame
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -305,6 +306,18 @@ private fun DmListRow(
     var menuOpen    by remember { mutableStateOf(false) }
     var confirmOpen by remember { mutableStateOf(false) }
     var menuOffset  by remember { mutableStateOf(androidx.compose.ui.unit.DpOffset.Zero) }
+    val mobile = LocalIsMobile.current
+    var sheetOpen   by remember { mutableStateOf(false) }
+
+    if (sheetOpen) {
+        ActionSheet(
+            onDismiss = { sheetOpen = false },
+            title = name,
+            actions = listOf(
+                SheetAction("Sohbeti Sil", Icons.Outlined.Delete, danger = true) { confirmOpen = true },
+            ),
+        )
+    }
 
     if (confirmOpen) {
         AlertDialog(
@@ -357,12 +370,14 @@ private fun DmListRow(
                     }
                 )
                 .clickable(onClick = onClick)
-                .padding(horizontal = 10.dp, vertical = 8.dp),
+                .onLongPress(name, mobile) { sheetOpen = true }
+                .padding(horizontal = if (mobile) 16.dp else 10.dp, vertical = if (mobile) 10.dp else 8.dp)
+                .then(if (mobile) Modifier.heightIn(min = 44.dp) else Modifier),
             verticalAlignment     = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(if (mobile) 14.dp else 8.dp),
         ) {
             Box {
-                UserAvatar(name, "", 28)
+                UserAvatar(name, "", if (mobile) 44 else 28)
                 if (isUnread) {
                     Box(
                         Modifier
@@ -377,7 +392,7 @@ private fun DmListRow(
                 Text(
                     text       = name,
                     color      = if (isUnread || isSelected) FwText else FwSub,
-                    fontSize   = 12.sp,
+                    fontSize   = if (mobile) 16.sp else 12.sp,
                     fontWeight = if (isUnread) FontWeight.SemiBold else FontWeight.Normal,
                     maxLines   = 1,
                     overflow   = TextOverflow.Ellipsis,
@@ -386,7 +401,7 @@ private fun DmListRow(
                     Text(
                         text     = subtitle,
                         color    = FwSub,
-                        fontSize = 10.sp,
+                        fontSize = if (mobile) 13.sp else 10.sp,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
@@ -416,7 +431,9 @@ private fun DmChatPane(
     recipientUid: String,
     recipientName: String,
     modifier: Modifier = Modifier,
+    showHeader: Boolean = true,
 ) {
+    val mobile    = LocalIsMobile.current
     val scope     = rememberCoroutineScope()
     val listState = rememberLazyListState()
     var messages      by remember(recipientUid) { mutableStateOf(listOf<ChatMessage>()) }
@@ -585,11 +602,7 @@ private fun DmChatPane(
         if (sendingImage) return
         val replyForImage = replyingTo; replyingTo = null
         scope.launch(Dispatchers.IO) {
-            val dialog = FileDialog(null as Frame?, "Dosya Seç (görsel, GIF, video…)", FileDialog.LOAD)
-            dialog.isVisible = true
-            val selectedFile = dialog.directory?.let { dir ->
-                dialog.file?.let { name -> java.io.File(dir, name) }
-            } ?: return@launch
+            val selectedFile = com.furcord.platform.pickFile("Dosya Seç (görsel, GIF, video…)") ?: return@launch
             if (!selectedFile.exists()) return@launch
             sendDmFiles(listOf(selectedFile), replyForImage)
         }
@@ -624,6 +637,7 @@ private fun DmChatPane(
             ),
     ) {
         // ── Sohbet başlık satırı ──────────────────────────────────────────────
+        if (showHeader) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -644,6 +658,7 @@ private fun DmChatPane(
             )
         }
         HorizontalDivider(color = FwOutline)
+        }
 
         // ── Mesaj listesi ─────────────────────────────────────────────────────
         LazyColumn(
@@ -651,8 +666,8 @@ private fun DmChatPane(
             modifier            = Modifier
                 .fillMaxWidth()
                 .weight(1f)
-                .padding(horizontal = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(3.dp),
+                .padding(horizontal = if (mobile) 12.dp else 10.dp),
+            verticalArrangement = Arrangement.spacedBy(if (mobile) 6.dp else 3.dp),
         ) {
             item { Spacer(Modifier.height(6.dp)) }
             if (visibleMessages.isEmpty()) {
@@ -673,8 +688,7 @@ private fun DmChatPane(
                     repliedMsg = if (msg.replyToId.isNotBlank()) messages.firstOrNull { it.id == msg.replyToId } else null,
                     onReply    = { replyingTo = it },
                     onCopy     = { m ->
-                        java.awt.Toolkit.getDefaultToolkit().systemClipboard
-                            .setContents(java.awt.datatransfer.StringSelection(m.text), null)
+                        com.furcord.platform.copyToClipboard(m.text)
                     },
                     onReact    = { m, e -> reactTo(m, e) },
                 )
@@ -718,6 +732,12 @@ private fun DmChatPane(
             verticalAlignment     = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
+            if (mobile) {
+                IconButton(onClick = ::sendImage, enabled = !sendingImage, modifier = Modifier.size(48.dp)) {
+                    if (sendingImage) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp, color = FwAccent)
+                    else Icon(Icons.Default.Add, "Dosya / görsel ekle", tint = FwSub, modifier = Modifier.size(26.dp))
+                }
+            }
             OutlinedTextField(
                 value         = inputText,
                 onValueChange = {
@@ -735,8 +755,11 @@ private fun DmChatPane(
                             true
                         } else false
                     },
-                placeholder = { Text("Mesaj yaz...", color = FwSub, fontSize = 12.sp) },
-                singleLine  = true,
+                placeholder = { Text("Mesaj yaz...", color = FwSub, fontSize = if (mobile) 15.sp else 12.sp) },
+                singleLine  = !mobile,
+                maxLines    = if (mobile) 4 else 1,
+                textStyle   = androidx.compose.ui.text.TextStyle(fontSize = if (mobile) 16.sp else 14.sp),
+                shape       = if (mobile) RoundedCornerShape(24.dp) else OutlinedTextFieldDefaults.shape,
                 colors      = OutlinedTextFieldDefaults.colors(
                     focusedBorderColor      = FwAccent,
                     unfocusedBorderColor    = Color.Transparent,
@@ -747,7 +770,7 @@ private fun DmChatPane(
                     cursorColor             = FwAccent,
                 ),
             )
-            IconButton(
+            if (!mobile) IconButton(
                     onClick  = ::sendImage,
                     enabled  = !sendingImage,
                     modifier = Modifier.size(30.dp),
@@ -761,7 +784,7 @@ private fun DmChatPane(
             IconButton(
                 onClick  = ::sendMessage,
                 enabled  = inputText.isNotBlank() && !sending,
-                modifier = Modifier.size(36.dp),
+                modifier = Modifier.size(if (mobile) 48.dp else 36.dp),
             ) {
                 if (sending) {
                     CircularProgressIndicator(
@@ -774,7 +797,7 @@ private fun DmChatPane(
                         imageVector        = Icons.AutoMirrored.Filled.Send,
                         contentDescription = "Gönder",
                         tint               = FwAccent,
-                        modifier           = Modifier.size(18.dp),
+                        modifier           = Modifier.size(if (mobile) 24.dp else 18.dp),
                     )
                 }
             }
@@ -797,8 +820,25 @@ private fun DmBubble(
     val interaction = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
     var showEmoji by remember { mutableStateOf(false) }
+    val mobile = LocalIsMobile.current
+    var sheet by remember { mutableStateOf(false) }
+    var emojiSheet by remember { mutableStateOf(false) }
+    val maxBubble = if (mobile) 270.dp else 240.dp
 
-    Box(Modifier.fillMaxWidth().hoverable(interaction)) {
+    if (sheet) {
+        ActionSheet(
+            onDismiss = { sheet = false },
+            header = { QuickReactionRow { sheet = false; onReact(msg, it) } },
+            actions = buildList {
+                add(SheetAction("Alıntıla", Icons.AutoMirrored.Outlined.Reply) { onReply(msg) })
+                if (msg.text.isNotBlank()) add(SheetAction("Kopyala", Icons.Outlined.ContentCopy) { onCopy(msg) })
+                add(SheetAction("Tepki ekle", Icons.Outlined.AddReaction) { emojiSheet = true })
+            },
+        )
+    }
+    if (emojiSheet) EmojiPickerSheet({ emojiSheet = false }) { onReact(msg, it) }
+
+    Box(Modifier.fillMaxWidth().hoverable(interaction).onLongPress(msg.id, mobile) { sheet = true }) {
         Row(
             modifier              = Modifier.fillMaxWidth(),
             horizontalArrangement = if (isMine) Arrangement.End else Arrangement.Start,
@@ -819,8 +859,8 @@ private fun DmBubble(
                                 bottomEnd   = 10.dp,
                             ),
                         )
-                        .padding(horizontal = 10.dp, vertical = 6.dp)
-                        .widthIn(max = 240.dp),
+                        .padding(horizontal = 12.dp, vertical = if (mobile) 8.dp else 6.dp)
+                        .widthIn(max = maxBubble),
                 ) {
                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         if (msg.replyToId.isNotBlank()) {
@@ -841,15 +881,15 @@ private fun DmBubble(
                             }
                         }
                         if (msg.text.isNotBlank()) {
-                            LinkifiedText(msg.text, fontSize = 13.sp, color = FwText, linkColor = Color(0xFFBBD0FF))
-                            LinkPreviewCard(msg.text, maxWidth = 240.dp, compact = true)
+                            LinkifiedText(msg.text, fontSize = if (mobile) 15.sp else 13.sp, color = FwText, linkColor = Color(0xFFBBD0FF))
+                            LinkPreviewCard(msg.text, maxWidth = maxBubble, compact = true)
                         }
                         if (msg.imageUrl.isNotBlank()) {
                             AttachmentView(
                                 url        = msg.imageUrl,
                                 idToken    = idToken,
-                                maxWidth   = 220.dp,
-                                maxHeight  = 180.dp,
+                                maxWidth   = if (mobile) 250.dp else 220.dp,
+                                maxHeight  = if (mobile) 260.dp else 180.dp,
                                 onDownload = { com.furcord.download.DownloadManager.downloadAttachment(msg.imageUrl, idToken) },
                             )
                         }
@@ -857,7 +897,7 @@ private fun DmBubble(
                 }
                 if (msg.reactions.isNotEmpty()) {
                     Spacer(Modifier.height(3.dp))
-                    ReactionChips(msg.reactions, myUid, onToggle = { onReact(msg, it) }, modifier = Modifier.widthIn(max = 240.dp))
+                    ReactionChips(msg.reactions, myUid, onToggle = { onReact(msg, it) }, modifier = Modifier.widthIn(max = maxBubble))
                 }
             }
         }
@@ -881,6 +921,128 @@ private fun DmBubble(
                         Icon(Icons.Outlined.AddReaction, "Tepki ver", tint = FwSub, modifier = Modifier.size(14.dp))
                     }
                     EmojiPickerMenu(showEmoji, { showEmoji = false }) { onReact(msg, it) }
+                }
+            }
+        }
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Mobil "Mesajlar" sekmesi: tam ekran sohbet listesi + tam ekran sohbet (kayan pencere yerine)
+// ─────────────────────────────────────────────────────────────────────────────
+@Composable
+fun MobileDmScreen(
+    currentUser: AuthUser,
+    initialUid: String?,
+    initialName: String?,
+    requestToken: Int,
+) {
+    val scope         = rememberCoroutineScope()
+    val conversations by DmRepository.threads.collectAsState()
+    val unreadThreads by DmRepository.unreadThreads.collectAsState()
+    var friends       by remember { mutableStateOf<List<FriendEntry>>(emptyList()) }
+    var friendsLoaded by remember { mutableStateOf(false) }
+    var selectedUid   by remember { mutableStateOf<String?>(null) }
+    var selectedName  by remember { mutableStateOf("") }
+    var showAdd       by remember { mutableStateOf(false) }
+
+    LaunchedEffect(currentUser.uid) {
+        runCatching { friends = FirestoreClient.listFriends(currentUser.uid, currentUser.idToken) }
+        friendsLoaded = true
+    }
+    // Bildirimden / sunucudan "Mesaj gönder" ile gelen istek
+    LaunchedEffect(requestToken) {
+        if (initialUid != null) { selectedUid = initialUid; selectedName = initialName ?: "" }
+    }
+    // Sohbet açıkken alt gezinme çubuğu gizlenir (tam ekran sohbet)
+    DisposableEffect(selectedUid != null) {
+        MobileChrome.setImmersive("dm", selectedUid != null)
+        onDispose { MobileChrome.setImmersive("dm", false) }
+    }
+    com.furcord.platform.PlatformBackHandler(enabled = selectedUid != null) { selectedUid = null; selectedName = "" }
+
+    if (showAdd) {
+        FriendAddDialog(
+            currentUser = currentUser,
+            onStartDm   = { uid, name -> showAdd = false; selectedUid = uid; selectedName = name },
+            onDismiss   = { showAdd = false },
+        )
+    }
+
+    val uid = selectedUid
+    if (uid != null && uid.isNotEmpty()) {
+        Column(
+            Modifier.fillMaxSize().background(FwBg)
+                .windowInsetsPadding(WindowInsets.ime.union(WindowInsets.navigationBars)),
+        ) {
+            MobileTopBar(
+                title = selectedName.ifBlank { "Sohbet" },
+                onBack = { selectedUid = null; selectedName = "" },
+            )
+            HorizontalDivider(color = FwOutline)
+            DmChatPane(
+                currentUser   = currentUser,
+                recipientUid  = uid,
+                recipientName = selectedName,
+                modifier      = Modifier.weight(1f).fillMaxWidth(),
+                showHeader    = false,
+            )
+        }
+        return
+    }
+
+    fun deleteChat(otherUid: String) {
+        DmRepository.clearConversation(listOf(currentUser.uid, otherUid).sorted().joinToString("_"))
+    }
+
+    Column(Modifier.fillMaxSize().background(FwBg)) {
+        MobileTopBar(
+            title = "Mesajlar",
+            actions = {
+                IconButton(onClick = { showAdd = true }, modifier = Modifier.size(48.dp)) {
+                    Icon(Icons.Default.PersonAdd, "Arkadaş ekle / mesaj gönder", tint = AppColors.TextPrimary)
+                }
+                MobileBellButton()
+            },
+        )
+        HorizontalDivider(color = FwOutline)
+        val convUids     = conversations.map { it.otherUid }.toSet()
+        val otherFriends = friends.filter { it.uid !in convUids }
+        if (conversations.isEmpty() && otherFriends.isEmpty()) {
+            Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
+                Text(
+                    text = if (friendsLoaded) "Henüz sohbet yok.\nSağ üstteki simgeyle arkadaş ekleyerek başla." else "Yükleniyor…",
+                    color = FwSub, fontSize = 15.sp, textAlign = TextAlign.Center,
+                )
+            }
+        } else {
+            LazyColumn(Modifier.fillMaxSize()) {
+                if (conversations.isNotEmpty()) {
+                    item(key = "hdr_conv") { DmListHeader("SOHBETLER") }
+                    items(conversations, key = { "c_" + it.dmId }) { conv ->
+                        DmListRow(
+                            name = conv.otherName, subtitle = conv.lastText, isSelected = false,
+                            isUnread = unreadThreads.any { it.dmId == conv.dmId },
+                            onClick = {
+                                selectedUid = conv.otherUid; selectedName = conv.otherName
+                                DmRepository.markRead(conv.dmId)
+                            },
+                            onDelete = { deleteChat(conv.otherUid) },
+                        )
+                    }
+                }
+                if (otherFriends.isNotEmpty()) {
+                    item(key = "hdr_friends") { DmListHeader("ARKADAŞLAR") }
+                    items(otherFriends, key = { "f_" + it.uid }) { friend ->
+                        DmListRow(
+                            name = friend.displayName, subtitle = friend.furcordId, isSelected = false, isUnread = false,
+                            onClick = {
+                                selectedUid = friend.uid; selectedName = friend.displayName
+                                scope.launch { runCatching { FirestoreClient.initDmThread(currentUser.uid, friend.uid, currentUser.idToken) } }
+                            },
+                            onDelete = { deleteChat(friend.uid) },
+                        )
+                    }
                 }
             }
         }

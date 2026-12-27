@@ -33,6 +33,8 @@ actual object ScreenShareManager {
         get() = ScreenEngine.localFrame
 
     actual fun startReceiver()     = ScreenEngine.startReceiver()
+    actual fun watchUser(uidHash: Int) = ScreenEngine.watchUser(uidHash)
+    actual fun hintBroadcaster(uidHash: Int) = ScreenEngine.hintBroadcaster(uidHash)
     actual fun stopReceiver()       = ScreenEngine.stopReceiver()
     actual fun stopReceiverFull()   = ScreenEngine.stopReceiverFull()
 
